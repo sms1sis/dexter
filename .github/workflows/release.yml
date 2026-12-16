@@ -63,7 +63,7 @@ jobs:
           echo "AR_$(echo "${{ matrix.target }}" | tr '-' '_')=$bin/llvm-ar" >> "$GITHUB_ENV"
 
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release --target ${{ matrix.target }}
 
       - name: Package
         run: |
