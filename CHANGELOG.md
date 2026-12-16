@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.5.0] - 2026-12-16
+
+### ✨ Features
+* **Dry Run:** New `-n` / `--dry-run` flag for `-o` and `-m`. Prints exactly which `su -c` commands (or which apps) would be touched and changes nothing on the device. Using it without `-o`/`-m` is a usage error and does not need root.
+* **Confirmation Before Batch Optimize:** `-m` now asks `[y/N]` before clearing profiles and recompiling apps. The prompt only appears on an interactive terminal, so scripts and Magisk services behave exactly as before. New `-y` / `--yes` skips it.
+* **Batch Progress:** `-m` shows `[i/N]` progress per app and the total elapsed time.
+
+### 🛠 Improvements
+* **Batch Keeps Going On Failure:** One failing app no longer aborts the whole `-m` run. Failures are collected, reported at the end, and the process exits non-zero (`1 of N app(s) failed to optimize`). Exit code behavior of a single `-o <package>` is unchanged.
+* **Single Source For Optimize Commands:** `optimize_commands()` builds the clear-profiles and compile commands and enforces the shell-safety allowlist; real runs and `--dry-run` share it.
+
+### 🐛 Bug Fixes
+* **Test Suite Compiled Again:** `test_label_heuristic_filters_class_names` did not compile (temporary dropped while borrowed), which broke `cargo test` entirely.
+
+### 🧪 Tests
+* Added tests for command building, shell-metacharacter rejection, the yes/no parser and the new CLI flags.
+
+### 📦 Dependencies / Build
+* Updated `nix` to 0.32.
+* Removed the leftover `OPENSSL_NO_VENDOR` build config and OpenSSL install step; the dependency tree no longer contains OpenSSL.
+* Added a manually triggered GitHub release workflow (aarch64 Android).
+
+---
+
 ## [0.4.3] - 2026-08-17
 
 ### 🔒 Security

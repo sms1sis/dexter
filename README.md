@@ -67,7 +67,12 @@ sudo ./target/release/dexter -o com.example.app
 sudo ./target/release/dexter -o all
 
 # Batch-optimize all user apps that lack speed/speed-profile
+# (asks for confirmation on an interactive terminal; add -y to skip)
 sudo ./target/release/dexter -m
+
+# Preview what -o / -m would do without changing anything
+sudo ./target/release/dexter -m --dry-run
+sudo ./target/release/dexter -o com.example.app -n
 ```
 
 ### Options
@@ -83,6 +88,8 @@ Options:
   -j, --json               Output results as JSON
   -o, --optimize <TARGET>  Optimize application(s). Use 'all' for background dexopt job, or specify a package name
   -m, --optimize-missing   Optimize all user apps that have no split part with 'speed' or 'speed-profile' status
+  -n, --dry-run            Show what -o / -m would do without changing anything on the device
+  -y, --yes                Skip the confirmation prompt shown before -m batch-optimizes apps
   -h, --help               Print help
   -V, --version            Print version
 ```

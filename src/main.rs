@@ -6,11 +6,12 @@ use rayon::prelude::*;
 use regex::Regex;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::process::{Command, Stdio};
 use serde::Serialize;
 use serde_json::json;
 use std::sync::LazyLock;
+use std::time::Instant;
 use unicode_width::{UnicodeWidthStr, UnicodeWidthChar};
 use terminal_size::{Width, terminal_size};
 
@@ -46,9 +47,17 @@ struct Args {
     /// Runs `dexter -o <package>` for each qualifying app.
     #[arg(short = 'm', long = "optimize-missing")]
     optimize_missing: bool,
+
+    /// Show what -o / -m would do without changing anything on the device.
+    #[arg(short = 'n', long = "dry-run")]
+    dry_run: bool,
+
+    /// Skip the confirmation prompt shown before -m batch-optimizes apps.
+    #[arg(short = 'y', long = "yes")]
+    yes: bool,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, ValueEnum, Debug)]
+#[derive(Copy, Clone, ValueEnum, Debug)]
 enum AppType {
     User,
     System,
@@ -66,7 +75,7 @@ impl fmt::Display for AppType {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug)]
 struct Package {
     name: String,
     path: String,
@@ -75,17 +84,13 @@ struct Package {
 impl Package {
     /// Fetches the package list using `pm list packages`.
     fn fetch_list(app_type: AppType) -> Result<Vec<Self>> {
-        let filter_flag = match app_type {
-            AppType::User => "-3",
-            AppType::System => "-s",
-            AppType::All => "",
-        };
-
         let mut cmd = Command::new("pm");
         cmd.arg("list").arg("packages").arg("-f");
-        if !filter_flag.is_empty() {
-            cmd.arg(filter_flag);
-        }
+        match app_type {
+            AppType::User => cmd.arg("-3"),
+            AppType::System => cmd.arg("-s"),
+            AppType::All => &mut cmd,
+        };
 
         let output = cmd.output()
             .with_context(|| "Failed to execute 'pm' command")?;
@@ -108,68 +113,39 @@ impl Package {
         Ok(list)
     }
 
-    /// Gets the application label from the APK file.
-    ///
-    /// NOTE: an earlier revision of this function tried native `apk-info`
-    /// parsing first on the theory that it avoids a subprocess spawn. In
-    /// practice this was a regression: the current `apk-info-zip` release
-    /// does full signature/certificate parsing per APK (pulls in `cms`,
-    /// `sha1`, `sha2`, `md-5`), which is far more expensive than a single
-    /// `aapt dump badging` subprocess call. Benchmarking confirmed `aapt`
-    /// first is significantly faster when `aapt` is installed, so that's
-    /// the primary path again. `AAPT_AVAILABLE` is still checked once and
-    /// cached, so this doesn't reintroduce the pre-0.2.0 problem of a wasted
-    /// spawn attempt per package when `aapt` is genuinely absent.
+    /// Resolves the app label: `aapt` first when installed (fastest), then
+    /// native `apk-info` parsing as a fallback.
     fn get_label(&self) -> Option<String> {
-        // 1. aapt: resolves string resources directly from the APK — fastest
-        // in practice, only attempted when known to be installed.
         if *AAPT_AVAILABLE {
             if let Some(label) = self.get_label_from_aapt() {
                 return Some(label);
             }
         }
 
-        // 2. apk-info native parsing: fallback when aapt is unavailable, or
-        // failed to resolve a label for this particular package (e.g. some
-        // split APKs).
-        if let Ok(apk) = Apk::new(&self.path) {
-            if let Some(label) = apk.get_application_label() {
-                let clean = label.trim().replace(['\r', '\n'], " ");
-                if !clean.is_empty() && Self::is_valid_label(&clean) {
-                    return Some(clean);
-                }
-            }
-        }
-
-        None
+        let apk = Apk::new(&self.path).ok()?;
+        let clean = apk.get_application_label()?.trim().replace(['\r', '\n'], " ");
+        (!clean.is_empty() && Self::is_valid_label(&clean)).then_some(clean)
     }
 
     /// Returns true if the string looks like a real human-readable app label.
     /// Rejects resource refs, class names, URLs, JSON blobs, and other garbage
     /// that some APKs mistakenly store in the application-label field.
     fn is_valid_label(label: &str) -> bool {
-        // Resource reference e.g. "@0x1040001"
         if label.starts_with('@') {
             return false;
         }
-        // URL e.g. "https://www.facebook.com/.well-known/..."
         if label.starts_with("http://") || label.starts_with("https://") {
             return false;
         }
-        // JSON blob e.g. "[{ \"include\": ... }]" or "{ ... }"
         if label.starts_with('[') || label.starts_with('{') {
             return false;
         }
-        // Bare package/class name e.g. "com.facebook.katana" or "com.foo.MainActivity"
         let is_class_like = label.contains('.')
             && !label.contains(' ')
             && label.chars().all(|c| c.is_alphanumeric() || c == '.' || c == '_' || c == '$');
         if is_class_like {
             return false;
         }
-        // Suspiciously long strings are almost certainly not a real label.
-        // Counts chars, not bytes, so multi-byte labels (CJK, emoji, accents)
-        // aren't unfairly penalized for their UTF-8 encoded size.
         if label.chars().count() > 64 {
             return false;
         }
@@ -200,11 +176,8 @@ impl Package {
         None
     }
 
-    /// Probes `aapt` directly (rather than via `which`) so detection uses
-    /// exactly the same PATH resolution `Command::new("aapt")` will use when
-    /// actually invoked. Under a root/`su` shell on Android, PATH can differ
-    /// from a normal login shell (and `which` may not even be present there),
-    /// so relying on `which` risked silently disabling the fast aapt path.
+    /// Probes `aapt` the same way it is later invoked: PATH under `su` can
+    /// differ from a login shell, and `which` may be missing.
     fn is_aapt_available() -> bool {
         Command::new("aapt")
             .arg("version")
@@ -216,8 +189,7 @@ impl Package {
     }
 }
 
-/// Whether `aapt` is installed, resolved once and cached — avoids spawning
-/// `which aapt` (or attempting `aapt` itself) on every package lookup.
+/// Whether `aapt` is installed, probed once.
 static AAPT_AVAILABLE: LazyLock<bool> = LazyLock::new(Package::is_aapt_available);
 
 #[derive(Debug, Clone, Serialize)]
@@ -230,9 +202,6 @@ struct Analyzer {
     results: HashMap<String, Vec<DexOptInfo>>,
 }
 
-// NOTE: previously matched `status=` OR `filter=`, but `dumpsys package dexopt`
-// output never contains a `filter=` field — that alternation was vestigial
-// dead weight. Renamed to reflect what it actually extracts.
 static STATUS_EXTRACT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\bstatus=([^\]\s]+)").expect("Invalid regex for status extraction")
 });
@@ -264,13 +233,9 @@ impl Analyzer {
                 current_pkg = Some(trimmed[1..trimmed.len() - 1].to_string());
             } else if let Some(ref pkg) = current_pkg {
                 if let Some(cap) = STATUS_EXTRACT_RE.captures(trimmed) {
-                    let status = cap.get(1)
-                        .map(|m| m.as_str().to_string())
-                        .unwrap_or_else(|| "unknown".to_string());
-
                     results.entry(pkg.clone()).or_default().push(DexOptInfo {
                         raw_line: trimmed.to_string(),
-                        status,
+                        status: cap[1].to_string(),
                     });
                 }
             }
@@ -332,13 +297,11 @@ impl UI {
     ) -> io::Result<()> {
         let min_width: usize = 40;
 
-        // Build plain (no ANSI) display name for accurate width measurement
         let full_display_name = match app_label {
             Some(label) => format!("{} ({})", label, pkg.name),
             None => pkg.name.clone(),
         };
 
-        // Unicode-aware truncation
         let display_name: String = if full_display_name.width() > max_term_width {
             let mut truncated = String::new();
             let mut w = 0usize;
@@ -356,20 +319,16 @@ impl UI {
             full_display_name
         };
 
-        // content_width = visual width of the plain text (no ANSI)
         let content_width = display_name.width();
-        // box_width = number of ─ chars; actual rendered line is │ + ─*box_width + │
         let box_width = (content_width + 4).max(min_width).min(max_term_width);
 
         let border = "─".repeat(box_width);
         writeln!(stdout, "{}", format!("┌{}┐", border).cyan())?;
 
-        // Padding: p_l + content_width + p_r == box_width (inner space between │ │)
         let p_space = box_width.saturating_sub(content_width);
         let p_l = p_space / 2;
         let p_r = p_space - p_l;
 
-        // Build colorized version — ANSI bytes don't affect terminal column positions
         let inner_content = if display_name.ends_with("...") {
             display_name.bold().bright_white().to_string()
         } else {
@@ -384,7 +343,6 @@ impl UI {
                             pkg.name.bold().bright_white()
                         )
                     } else {
-                        // Suffix was truncated — colour whole string
                         display_name.bold().bright_white().to_string()
                     }
                 }
@@ -499,6 +457,10 @@ impl UI {
     }
 }
 
+fn term_width() -> usize {
+    terminal_size().map_or(120, |(Width(w), _)| (w as usize).saturating_sub(4))
+}
+
 fn check_root() -> Result<()> {
     if !nix::unistd::Uid::current().is_root() {
         anyhow::bail!("{}", "This tool requires root access (su).".red().bold());
@@ -506,11 +468,8 @@ fn check_root() -> Result<()> {
     Ok(())
 }
 
-/// Whitelist check applied before any user-supplied string is interpolated into
-/// a command string executed via `su -c "<string>"`. Android package/component
-/// names are restricted to ASCII alphanumerics, '.', '_', and '-', so anything
-/// outside that set is rejected rather than risking shell metacharacters
-/// (`;`, `` ` ``, `$()`, etc.) being interpreted by the shell `su -c` invokes.
+/// Package names are limited to ASCII alphanumerics, '.', '_' and '-' so nothing
+/// interpolated into `su -c "..."` can carry shell metacharacters.
 fn is_shell_safe_target(target: &str) -> bool {
     !target.is_empty()
         && target
@@ -518,20 +477,28 @@ fn is_shell_safe_target(target: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
 }
 
-/// Clears app profiles then force-compiles a single package to 'speed'.
-/// Extracted from what was previously duplicated logic in both the `-o`
-/// optimize path and the `-m` optimize-missing loop.
-fn optimize_package(target: &str) -> Result<()> {
+/// The commands that optimize a package: clear its profiles, then compile to
+/// 'speed'. Shared by real runs and `--dry-run`; enforces the name allowlist.
+fn optimize_commands(target: &str) -> Result<[String; 2]> {
     if !is_shell_safe_target(target) {
         anyhow::bail!(
             "Refusing to optimize '{}': contains characters not valid in a package name",
             target
         );
     }
+    Ok([
+        format!("pm art clear-app-profiles {}", target),
+        format!("cmd package compile -m speed -f {}", target),
+    ])
+}
 
+/// Clears profiles and force-compiles one package. `Ok(true)` if the compile
+/// succeeded, `Ok(false)` if it ran and failed, `Err` if a command could not be
+/// spawned or the name was rejected. A failed profile clear only warns.
+fn optimize_package(target: &str) -> Result<bool> {
+    let [cmd_clear, cmd_compile] = optimize_commands(target)?;
     let prefix = "[-]".cyan();
 
-    let cmd_clear = format!("pm art clear-app-profiles {}", target);
     let status1 = Command::new("su")
         .arg("-c")
         .arg(&cmd_clear)
@@ -541,7 +508,6 @@ fn optimize_package(target: &str) -> Result<()> {
         eprintln!("{} Failed to clear app profiles for {}", prefix, target);
     }
 
-    let cmd_compile = format!("cmd package compile -m speed -f {}", target);
     let status2 = Command::new("su")
         .arg("-c")
         .arg(&cmd_compile)
@@ -551,15 +517,29 @@ fn optimize_package(target: &str) -> Result<()> {
         eprintln!("{} Failed to compile {}", prefix, target);
     }
 
-    Ok(())
+    Ok(status2.success())
+}
+
+/// True for "y" / "yes" (any case, surrounding whitespace ignored).
+fn is_affirmative(answer: &str) -> bool {
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+/// Asks a yes/no question on stdin; the default (empty input / EOF) is "no".
+fn confirm(question: &str) -> io::Result<bool> {
+    print!("{} [y/N] ", question);
+    io::stdout().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    Ok(is_affirmative(&line))
 }
 
 fn main() -> Result<()> {
-    // Parsed *before* the root check: clap intercepts and exits on its own for
-    // --help/--version/invalid-args during parse(), so those must not require
-    // root. Previously check_root() ran first, meaning `dexter --help` failed
-    // with a root error instead of printing help.
+    // Parsed before the root check so --help/--version don't require root.
     let mut args = Args::parse();
+    if args.dry_run && args.optimize.is_none() && !args.optimize_missing {
+        anyhow::bail!("--dry-run only applies together with -o/--optimize or -m/--optimize-missing");
+    }
     check_root()?;
 
     if let Some(ref target) = args.optimize {
@@ -572,24 +552,36 @@ fn main() -> Result<()> {
     let prefix = "[-]".cyan();
 
     if let Some(ref target) = args.optimize {
-        let msg = if target == "all" {
-            "Triggering background dexopt job...".to_string().bold()
-        } else {
-            format!("Optimizing package: {}", target).bold()
-        };
-        println!("{} {}", prefix, msg);
-
-        if target == "all" {
-            let status = Command::new("su")
-                .arg("-c")
-                .arg("cmd package bg-dexopt-job")
-                .status()
-                .with_context(|| "Failed to execute background optimization")?;
-            if !status.success() {
-                eprintln!("{} Optimization command failed.", prefix);
+        if args.dry_run {
+            if target == "all" {
+                println!("{} {} su -c \"cmd package bg-dexopt-job\"", prefix, "Dry run, would run:".yellow().bold());
+            } else {
+                let cmds = optimize_commands(target)?;
+                println!("{} {} {}", prefix, "Dry run, would optimize:".yellow().bold(), target);
+                for cmd in &cmds {
+                    println!("      su -c \"{}\"", cmd);
+                }
             }
         } else {
-            optimize_package(target)?;
+            let msg = if target == "all" {
+                "Triggering background dexopt job...".bold()
+            } else {
+                format!("Optimizing package: {}", target).bold()
+            };
+            println!("{} {}", prefix, msg);
+
+            if target == "all" {
+                let status = Command::new("su")
+                    .arg("-c")
+                    .arg("cmd package bg-dexopt-job")
+                    .status()
+                    .with_context(|| "Failed to execute background optimization")?;
+                if !status.success() {
+                    eprintln!("{} Optimization command failed.", prefix);
+                }
+            } else {
+                optimize_package(target)?;
+            }
         }
     }
 
@@ -605,74 +597,111 @@ fn main() -> Result<()> {
     let dump = Analyzer::fetch_dump()?;
     let analyzer = Analyzer::new(&dump);
 
-    // --optimize-missing: compile every user app that has no split part with
-    // speed or speed-profile, then show the same verbose block entries as -o.
     if args.optimize_missing {
-        // Always work on user apps for this flag, regardless of --type.
-        let user_packages = if matches!(args.r#type, AppType::User) {
-            packages.clone()
+        // Always user apps, regardless of --type.
+        let user_packages_storage;
+        let user_packages: &[Package] = if matches!(args.r#type, AppType::User) {
+            &packages
         } else {
-            Package::fetch_list(AppType::User)?
+            user_packages_storage = Package::fetch_list(AppType::User)?;
+            &user_packages_storage
         };
 
-        let candidate_names: Vec<String> = user_packages
+        let candidates: Vec<&Package> = user_packages
             .iter()
             .filter(|pkg| !analyzer.has_speed_status(&pkg.name))
-            .map(|pkg| pkg.name.clone())
             .collect();
 
-        if candidate_names.is_empty() {
+        if candidates.is_empty() {
             println!("{} {}", prefix, "All user apps already have speed/speed-profile — nothing to do.".green().bold());
             return Ok(());
         }
 
+        let total = candidates.len();
         println!(
-            "{} Found {} user app(s) without speed/speed-profile. Optimizing...",
+            "{} Found {} user app(s) without speed/speed-profile.",
             prefix,
-            candidate_names.len().to_string().yellow().bold()
+            total.to_string().yellow().bold()
         );
 
-        for name in &candidate_names {
-            println!("{} Optimizing: {}", prefix, name.bright_white().bold());
-            optimize_package(name)?;
+        if args.dry_run {
+            for pkg in &candidates {
+                println!("  {} {}", "would optimize:".dimmed(), pkg.name.bright_white());
+            }
+            println!("{} {}", prefix, "Dry run: nothing was changed.".yellow().bold());
+            return Ok(());
         }
 
-        // Re-fetch the dump so the display reflects the freshly compiled statuses.
+        // Prompt only on a terminal so scripts and Magisk services are unaffected.
+        if !args.yes && io::stdin().is_terminal() {
+            let question = format!("Clear profiles and recompile {} app(s) with 'speed'?", total);
+            if !confirm(&question)? {
+                println!("{} Aborted.", prefix);
+                return Ok(());
+            }
+        }
+
+        let started = Instant::now();
+        let mut failed: Vec<(String, String)> = Vec::new();
+        for (i, pkg) in candidates.iter().enumerate() {
+            println!(
+                "{} [{}/{}] Optimizing: {}",
+                prefix,
+                i + 1,
+                total,
+                pkg.name.bright_white().bold()
+            );
+            // One bad package must not abort the whole batch.
+            match optimize_package(&pkg.name) {
+                Ok(true) => {}
+                Ok(false) => failed.push((pkg.name.clone(), "compile command failed".to_string())),
+                Err(e) => {
+                    eprintln!("{} {:#}", prefix, e);
+                    failed.push((pkg.name.clone(), format!("{:#}", e)));
+                }
+            }
+        }
+        println!(
+            "{} Optimized {}/{} app(s) in {:.1}s",
+            prefix,
+            (total - failed.len()).to_string().green().bold(),
+            total,
+            started.elapsed().as_secs_f32()
+        );
+
         println!("{} {}", prefix, "Fetching updated dexopt dump...".bold());
         let updated_dump = Analyzer::fetch_dump()?;
         let updated_analyzer = Analyzer::new(&updated_dump);
 
-        let max_term_width = if let Some((Width(w), _)) = terminal_size() {
-            (w as usize).saturating_sub(4)
-        } else {
-            120
-        };
+        let max_term_width = term_width();
         let mut stdout = io::stdout();
 
-        let display_pkgs: Vec<&Package> = user_packages
-            .iter()
-            .filter(|pkg| candidate_names.iter().any(|n| n == &pkg.name))
+        let display_data: Vec<(&Package, Option<String>, Option<&Vec<DexOptInfo>>)> = candidates
+            .par_iter()
+            .map(|pkg| (*pkg, pkg.get_label(), updated_analyzer.get_info(&pkg.name)))
             .collect();
-
-        let display_data: Vec<(&Package, Option<String>, Option<&Vec<DexOptInfo>>)> =
-            display_pkgs
-                .par_iter()
-                .map(|pkg| (*pkg, pkg.get_label(), updated_analyzer.get_info(&pkg.name)))
-                .collect();
 
         for (pkg, app_label, info_list) in display_data {
             UI::print_block_entry(&mut stdout, pkg, app_label.as_deref(), info_list, max_term_width)?;
         }
 
         let mut stats: BTreeMap<String, usize> = BTreeMap::new();
-        for name in &candidate_names {
-            if let Some(infos) = updated_analyzer.get_info(name) {
+        for pkg in &candidates {
+            if let Some(infos) = updated_analyzer.get_info(&pkg.name) {
                 for info in infos {
                     *stats.entry(info.status.clone()).or_insert(0) += 1;
                 }
             }
         }
-        UI::print_summary(candidate_names.len(), &stats, AppType::User);
+        UI::print_summary(total, &stats, AppType::User);
+
+        if !failed.is_empty() {
+            eprintln!("\n{} {} app(s) failed to optimize:", "[!]".red().bold(), failed.len());
+            for (name, why) in &failed {
+                eprintln!("  - {}: {}", name, why);
+            }
+            anyhow::bail!("{} of {} app(s) failed to optimize", failed.len(), total);
+        }
 
         return Ok(());
     }
@@ -685,19 +714,13 @@ fn main() -> Result<()> {
     let mut stats: BTreeMap<String, usize> = BTreeMap::new();
     let mut total_displayed = 0;
     let mut json_results = Vec::new();
-    let max_term_width = if let Some((Width(w), _)) = terminal_size() {
-        (w as usize).saturating_sub(4)
-    } else {
-        120
-    };
+    let max_term_width = term_width();
 
-    // Step 1: name filter (cheap string match)
     let name_filtered: Vec<&Package> = packages
         .iter()
         .filter(|pkg| args.filter.as_ref().is_none_or(|f| pkg.name.contains(f)))
         .collect();
 
-    // Step 2: status filter (cheap lookup, no label fetching)
     let status_filtered: Vec<(&Package, Option<&Vec<DexOptInfo>>)> = name_filtered
         .iter()
         .filter_map(|pkg| {
@@ -714,7 +737,6 @@ fn main() -> Result<()> {
         })
         .collect();
 
-    // Step 3: fetch labels only for survivors (parallel for verbose/json)
     let display_data: Vec<(&Package, Option<String>, Option<&Vec<DexOptInfo>>)> =
         if args.verbose || args.json {
             status_filtered
@@ -772,7 +794,7 @@ fn main() -> Result<()> {
     } else {
         UI::print_summary(total_displayed, &stats, args.r#type);
 
-        if args.verbose && !Package::is_aapt_available() {
+        if args.verbose && !*AAPT_AVAILABLE {
             println!();
             eprintln!("{}", "Warning: 'aapt' is not installed. Some application labels might be missing.".yellow().bold());
             eprintln!("{}", "Install it via 'pkg install aapt' for the best experience.".yellow().bold());
@@ -809,18 +831,19 @@ mod tests {
 
     #[test]
     fn test_label_heuristic_filters_class_names() {
+        let too_long = "a".repeat(65);
         let cases: &[(&str, bool)] = &[
-            ("com.example.SomeActivity", false),                        // class-like
-            ("com.foo.bar", false),                                     // package-like
-            ("@0x1040001", false),                                      // resource ref
-            ("https://www.facebook.com/.well-known/assetlinks.json", false), // URL
-            ("[{ \"include\": \"https://example.com\" }]", false), // JSON blob
-            ("{ \"key\": \"value\" }", false),                     // JSON object
-            ("a".repeat(65).as_str(), false),                           // too long
-            ("My Cool App", true),                                      // real label
-            ("MyApp", true),                                            // simple word
-            ("Calculator", true),                                       // simple word
-            ("Facebook", true),                                         // real label
+            ("com.example.SomeActivity", false),
+            ("com.foo.bar", false),
+            ("@0x1040001", false),
+            ("https://www.facebook.com/.well-known/assetlinks.json", false),
+            ("[{ \"include\": \"https://example.com\" }]", false),
+            ("{ \"key\": \"value\" }", false),
+            (too_long.as_str(), false),
+            ("My Cool App", true),
+            ("MyApp", true),
+            ("Calculator", true),
+            ("Facebook", true),
         ];
 
         for (label, should_keep) in cases {
@@ -846,34 +869,46 @@ mod tests {
 "#;
         let analyzer = Analyzer::new(dump);
 
-        // Single part with speed-profile → true
         assert!(analyzer.has_speed_status("com.example.optimized"));
 
-        // Multiple parts, one has speed → true (split-part rule: if any has speed, skip)
         assert!(analyzer.has_speed_status("com.example.partially.optimized"));
 
-        // Single part with verify only → false
         assert!(!analyzer.has_speed_status("com.example.unoptimized"));
 
-        // No dexopt info at all → false
         assert!(!analyzer.has_speed_status("com.example.no.info"));
 
-        // Non-existent package → false
         assert!(!analyzer.has_speed_status("com.does.not.exist"));
     }
 
     #[test]
-    fn test_box_padding_is_exact() {
-        // p_l + content_width + p_r must equal box_width exactly
-        for content_len in [5, 20, 40, 60, 80] {
-            let min_width: usize = 40;
-            let max_term_width: usize = 120;
-            let box_width = (content_len + 4).max(min_width).min(max_term_width);
-            let p_space = box_width.saturating_sub(content_len);
-            let p_l = p_space / 2;
-            let p_r = p_space - p_l;
-            assert_eq!(p_l + content_len + p_r, box_width,
-                "Padding mismatch for content_len={}", content_len);
+    fn test_optimize_commands_are_built_for_safe_names() {
+        let [clear, compile] = optimize_commands("com.example.app").unwrap();
+        assert_eq!(clear, "pm art clear-app-profiles com.example.app");
+        assert_eq!(compile, "cmd package compile -m speed -f com.example.app");
+        assert!(optimize_commands("com.foo_bar-baz.App2").is_ok());
+    }
+
+    #[test]
+    fn test_optimize_commands_reject_shell_metacharacters() {
+        for bad in ["", "a b", "a;reboot", "a$(id)", "a`id`", "a&&b", "a|b", "a\nb", "a'b", "a\"b"] {
+            assert!(optimize_commands(bad).is_err(), "should reject {:?}", bad);
         }
+    }
+
+    #[test]
+    fn test_is_affirmative() {
+        for yes in ["y", "Y", "yes", "YES", " Yes \n", "y\r\n"] {
+            assert!(is_affirmative(yes), "should accept {:?}", yes);
+        }
+        for no in ["", "\n", "n", "no", "yep", "ye", "yes please", "0"] {
+            assert!(!is_affirmative(no), "should reject {:?}", no);
+        }
+    }
+
+    #[test]
+    fn test_new_flags_parse() {
+        assert!(Args::try_parse_from(["dexter", "-m", "-n", "-y"]).is_ok());
+        let a = Args::try_parse_from(["dexter", "-o", "com.example.app", "--dry-run"]).unwrap();
+        assert!(a.dry_run && !a.yes);
     }
 }
