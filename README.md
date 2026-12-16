@@ -23,7 +23,7 @@ An advanced, high-performance Android DexOpt status analyzer written in Rust. Th
 
 1. **Install Dependencies** (Termux):
    ```bash
-   pkg install rust openssl
+   pkg install rust
    # Optional but recommended:
    pkg install aapt
    ```
@@ -32,8 +32,7 @@ An advanced, high-performance Android DexOpt status analyzer written in Rust. Th
    ```bash
    git clone https://github.com/sms1sis/dexter.git
    cd dexter
-   # We use system OpenSSL to avoid complex cross-compilation on Android
-   OPENSSL_NO_VENDOR=1 cargo build --release
+   cargo build --release
    ```
 
 The binary will be available at `target/release/dexter`.

@@ -1,0 +1,116 @@
+name: Release
+
+# Manual only: Actions tab -> Release -> Run workflow
+on:
+  workflow_dispatch:
+    inputs:
+      prerelease:
+        description: "Mark as pre-release"
+        type: boolean
+        default: false
+      draft:
+        description: "Create as draft (review before publishing)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  ANDROID_API: "24"
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: aarch64-linux-android
+            clang: aarch64-linux-android
+            suffix: android-arm64
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Read package metadata
+        id: meta
+        run: |
+          meta=$(cargo metadata --no-deps --format-version 1)
+          echo "version=$(jq -r '.packages[0].version' <<<"$meta")" >> "$GITHUB_OUTPUT"
+          echo "bin=$(jq -r '.packages[0].targets[] | select(.kind[]=="bin") | .name' <<<"$meta" | head -n1)" >> "$GITHUB_OUTPUT"
+
+      - name: Configure NDK linker
+        run: |
+          bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cc="$bin/${{ matrix.clang }}${ANDROID_API}-clang"
+          test -x "$cc" || { echo "NDK clang not found: $cc"; exit 1; }
+          upper=$(echo "${{ matrix.target }}" | tr 'a-z-' 'A-Z_')
+          echo "CARGO_TARGET_${upper}_LINKER=$cc" >> "$GITHUB_ENV"
+          echo "CC_$(echo "${{ matrix.target }}" | tr '-' '_')=$cc" >> "$GITHUB_ENV"
+          echo "AR_$(echo "${{ matrix.target }}" | tr '-' '_')=$bin/llvm-ar" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package
+        run: |
+          name="${{ steps.meta.outputs.bin }}-v${{ steps.meta.outputs.version }}-${{ matrix.suffix }}"
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/${{ steps.meta.outputs.bin }}" "dist/$name"
+          cd dist && sha256sum "$name" > "$name.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.suffix }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Prepare release notes
+        run: |
+          v="${{ needs.build.outputs.version }}"
+          awk -v v="$v" '
+            index($0, "## [" v "]") == 1 { f=1; next }
+            f && /^## \[/ { exit }
+            f && /^---$/ { next }
+            f
+          ' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then echo "Release v$v" > notes.md; fi
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v${{ needs.build.outputs.version }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists. Bump the version in Cargo.toml first."
+            exit 1
+          fi
+          args=(--target "${{ github.sha }}" --title "$tag" --notes-file notes.md)
+          [ "${{ inputs.prerelease }}" = "true" ] && args+=(--prerelease)
+          [ "${{ inputs.draft }}" = "true" ] && args+=(--draft)
+          gh release create "$tag" dist/* "${args[@]}"
