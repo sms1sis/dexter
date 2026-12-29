@@ -363,6 +363,24 @@ impl Analyzer {
     }
 }
 
+/// Summary row for packages without a dexopt status, such as resource-only overlays.
+const NO_INFO: &str = "no dexopt info";
+
+/// Counts a package once, by its first dexopt line (base APK), so that the
+/// summary rows add up to the number of packages.
+fn tally(
+    infos: Option<&Vec<DexOptInfo>>,
+    stats: &mut BTreeMap<String, usize>,
+    reasons: &mut BTreeMap<String, usize>,
+) {
+    let base = infos.and_then(|i| i.first());
+    let status = base.map_or(NO_INFO, |i| i.status.as_str());
+    *stats.entry(status.to_string()).or_insert(0) += 1;
+    if let Some(reason) = base.and_then(|i| i.reason.as_ref()) {
+        *reasons.entry(reason.clone()).or_insert(0) += 1;
+    }
+}
+
 struct UI;
 
 impl UI {
@@ -967,14 +985,11 @@ fn main() -> Result<()> {
         }
 
         let mut stats: BTreeMap<String, usize> = BTreeMap::new();
+        let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
         for pkg in &candidates {
-            if let Some(infos) = updated_analyzer.get_info(&pkg.name) {
-                for info in infos {
-                    *stats.entry(info.status.clone()).or_insert(0) += 1;
-                }
-            }
+            tally(updated_analyzer.get_info(&pkg.name), &mut stats, &mut reasons);
         }
-        UI::print_summary(total, &stats, &BTreeMap::new(), None, AppType::User);
+        UI::print_summary(total, &stats, &reasons, None, AppType::User);
 
         let names: Vec<&str> = candidates.iter().map(|p| p.name.as_str()).collect();
         println!("\n{}", "Before → After".bold().underline());
@@ -1034,14 +1049,7 @@ fn main() -> Result<()> {
         total_displayed += 1;
         total_bytes += bytes.unwrap_or(0);
 
-        if let Some(infos) = info_list {
-            for info in infos {
-                *stats.entry(info.status.clone()).or_insert(0) += 1;
-                if let Some(ref reason) = info.reason {
-                    *reasons.entry(reason.clone()).or_insert(0) += 1;
-                }
-            }
-        }
+        tally(info_list, &mut stats, &mut reasons);
 
         if args.json {
             let mut entry = json!({
@@ -1164,6 +1172,19 @@ mod tests {
         assert!(!a.matches("a.b", Some("speed-profile"), Some("install")));
         assert!(a.matches("missing", None, None));
         assert!(!a.matches("missing", None, Some("install")));
+    }
+
+    #[test]
+    fn test_tally_counts_each_package_once() {
+        let a = Analyzer::new(
+            "[a.b]\n  arm64: [status=speed-profile] [reason=cmdline]\n  arm64: [status=speed] [reason=install]\n[c.d]\n",
+        );
+        let (mut stats, mut reasons) = (BTreeMap::new(), BTreeMap::new());
+        for name in ["a.b", "c.d"] {
+            tally(a.get_info(name), &mut stats, &mut reasons);
+        }
+        assert_eq!(stats, BTreeMap::from([("speed-profile".to_string(), 1), (NO_INFO.to_string(), 1)]));
+        assert_eq!(reasons, BTreeMap::from([("cmdline".to_string(), 1)]));
     }
 
     #[test]

@@ -6,6 +6,9 @@
 * **Size Layout:** `--size` and `--sort size` now use the same boxed layout as `-v`, with app labels and an `artifacts:` line.
 * **Reason Colors:** Compile reason counts in the summary are colored by reason.
 
+### 🐛 Bug Fixes
+* **Summary Totals:** The breakdown and compile reasons now count each package once, by its base APK, instead of once per split APK and ABI. Packages without a status are listed as `no dexopt info`, so the breakdown adds up to the total.
+
 ---
 
 ## [0.6.0] - 2026-12-29
