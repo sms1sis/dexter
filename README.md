@@ -5,10 +5,14 @@ An advanced, high-performance Android DexOpt status analyzer written in Rust. Th
 ## Features
 
 - **Blazing Fast**: Captures global state in a single pass instead of per-package lookups.
-- **Robust Label Resolution**: Uses a hybrid approach ( aapt + 'Native Parsing` fallback) to correctly identify app names, even for split APKs.
+- **Robust Label Resolution**: Uses a hybrid approach (`aapt` first, native APK parsing as the fallback) to correctly identify app names, even for split APKs.
 - **Visuals**: Unicode-aware, perfectly aligned boxes that respect your terminal width.
 - **Advanced Filtering**: Filter by package name or **DexOpt Status** (e.g., find all `error` or `run-from-apk` apps).
-- **App Optimization**: Force optimize specific apps, batch-optimize all unoptimized user apps, or trigger a system-wide background dexopt job.
+- **App Optimization**: Force optimize specific apps, batch-optimize all unoptimized user apps, or trigger a system-wide background dexopt job, with a choice of compile mode.
+- **Reset**: Remove an app's compiled code to reclaim storage.
+- **Artifact Sizes**: See how much space each app's oat/vdex/art files use.
+- **Snapshots**: Save the dexopt state and compare against it later, e.g. after an OTA update.
+- **Shell Completions**: For bash, zsh, fish and others.
 - **JSON Output**: Export structured data for automation and scripts.
 - **Root Check**: Built-in validation to ensure proper privileges.
 
@@ -35,7 +39,9 @@ An advanced, high-performance Android DexOpt status analyzer written in Rust. Th
    cargo build --release
    ```
 
-The binary will be available at `target/release/dexter`.
+The binary will be available at `target/release/dexter-rs`.
+
+Prebuilt `aarch64` Android binaries, when published, are on the [Releases page](https://github.com/sms1sis/dexter/releases).
 
 ## Usage
 
@@ -43,61 +49,106 @@ Run the tool with root privileges:
 
 ```bash
 # Analyze user apps (default)
-sudo ./target/release/dexter
+sudo ./target/release/dexter-rs
 
 # Analyze system apps
-sudo ./target/release/dexter -t system
+sudo ./target/release/dexter-rs -t system
 
 # Show verbose details for each package
-sudo ./target/release/dexter -v
+sudo ./target/release/dexter-rs -v
 
 # Filter by name
-sudo ./target/release/dexter -f google
+sudo ./target/release/dexter-rs -f google
 
-# Filter by dexopt status
-sudo ./target/release/dexter -s run-from-apk
+# Filter by dexopt status (exact match) or compilation reason
+sudo ./target/release/dexter-rs -s run-from-apk
+sudo ./target/release/dexter-rs --reason install
+
+# Show artifact sizes, largest first
+sudo ./target/release/dexter-rs --sort size
 
 # Output as JSON (useful for scripts)
-sudo ./target/release/dexter -j
+sudo ./target/release/dexter-rs -j
 
 # Optimize a specific package (clears profiles then compiles to 'speed')
-sudo ./target/release/dexter -o com.example.app
+sudo ./target/release/dexter-rs -o com.example.app
+
+# Compile from the app's profile instead (profiles are kept)
+sudo ./target/release/dexter-rs -o com.example.app --mode speed-profile
+
+# Remove compiled code to reclaim storage
+sudo ./target/release/dexter-rs --reset com.example.app
 
 # Trigger system background dexopt job
-sudo ./target/release/dexter -o all
+sudo ./target/release/dexter-rs -o all
 
-# Batch-optimize all user apps that lack speed/speed-profile
+# Batch-optimize all user apps not yet compiled to the target mode or better.
+# Honors -f, -s and --reason
 # (asks for confirmation on an interactive terminal; add -y to skip)
-sudo ./target/release/dexter -m
+sudo ./target/release/dexter-rs -m
 
 # Preview what -o / -m would do without changing anything
-sudo ./target/release/dexter -m --dry-run
-sudo ./target/release/dexter -o com.example.app -n
+sudo ./target/release/dexter-rs -m --dry-run
+sudo ./target/release/dexter-rs -o com.example.app -n
+
+# Save the state, then see what changed
+sudo ./target/release/dexter-rs --snapshot before.json
+sudo ./target/release/dexter-rs --diff before.json
+
+# Install shell completions (bash example; does not need root)
+./target/release/dexter-rs --completions bash > ~/.local/share/bash-completion/completions/dexter-rs
 ```
 
 ### Options
 
 ```text
-Usage: dexter [OPTIONS]
+Usage: dexter-rs [OPTIONS]
 
 Options:
-  -f, --filter <FILTER>    Filter packages by name (substring match)
-  -s, --status <STATUS>    Filter by specific dexopt status (e.g., 'speed', 'verify', 'error')
-  -t, --type <TYPE>        Type of applications to analyze [default: user] [possible values: user, system, all]
-  -v, --verbose            Show detailed information for each package
-  -j, --json               Output results as JSON
-  -o, --optimize <TARGET>  Optimize application(s). Use 'all' for background dexopt job, or specify a package name
-  -m, --optimize-missing   Optimize all user apps that have no split part with 'speed' or 'speed-profile' status
-  -n, --dry-run            Show what -o / -m would do without changing anything on the device
-  -y, --yes                Skip the confirmation prompt shown before -m batch-optimizes apps
-  -h, --help               Print help
-  -V, --version            Print version
+  -f, --filter <FILTER>      Filter packages by name (substring match)
+  -s, --status <STATUS>      Filter by exact dexopt status (e.g., 'speed', 'verify', 'error')
+      --reason <REASON>      Filter by compilation reason (e.g., 'bg-dexopt', 'install', 'cmdline')
+  -t, --type <TYPE>          Type of applications to analyze [default: user] [possible values: user, system, all]
+  -v, --verbose              Show detailed information for each package
+  -j, --json                 Output results as JSON
+  -o, --optimize <OPTIMIZE>  Optimize application(s). Use 'all' for background dexopt job, or specify a package name
+  -m, --optimize-missing     Optimize all user apps that have no split part compiled to the target mode or better. Honors -f, -s and --reason
+      --reset <PACKAGE>      Remove a package's compiled code to reclaim storage
+      --mode <MODE>          Compile mode for -o and -m [default: speed] [possible values: verify, speed-profile, speed, everything]
+      --keep-profiles        Keep app profiles instead of clearing them before compiling (implied by --mode speed-profile)
+      --size                 Show the disk space used by each app's oat/vdex/art files
+      --sort <SORT>          Sort order; 'size' lists the largest first and implies --size [possible values: name, size]
+      --snapshot <FILE>      Save the current dexopt state to a file
+      --diff <FILE>          Compare the current dexopt state with a saved snapshot
+      --completions <SHELL>  Print a shell completion script and exit [possible values: bash, elvish, fish, powershell, zsh]
+  -n, --dry-run              Show what -o / -m / --reset would do without changing anything on the device
+  -y, --yes                  Skip the confirmation prompt shown before -m batch-optimizes apps
+  -h, --help                 Print help
+  -V, --version              Print version
 ```
+
+### Compile Modes
+
+Used with `-o` and `-m` through `--mode`.
+
+| Mode | What it compiles | Profiles |
+|---|---|---|
+| `speed` (default) | All code | Cleared first, unless `--keep-profiles` is given |
+| `speed-profile` | Code listed in the app's profile | Always kept |
+| `verify` | Nothing, bytecode is only verified | Cleared first, unless `--keep-profiles` is given |
+| `everything` | Everything that can be compiled | Cleared first, unless `--keep-profiles` is given |
+
+`-m` skips apps that already meet the target. For `speed` and `speed-profile`, any of `speed`, `speed-profile` or `everything` counts.
+
+### Snapshots
+
+`--diff` compares dexopt statuses only, so a change in compile reason alone is not listed. Use the same `--type` as when the snapshot was taken.
 
 ### DexOpt Status Reference
 
 | Status | Meaning |
 |---|---|
+| `everything` | Everything that can be compiled is compiled |
 | `speed` | Fully compiled to native code — best runtime performance |
 | `speed-profile` | Compiled based on a profile — good balance of performance and install size |
 | `verify` | Bytecode verified only — slower at runtime |
@@ -107,4 +158,4 @@ Options:
 
 ## License
 
-GPL-3.0 license
+GPL-3.0-or-later. See [LICENSE](LICENSE).

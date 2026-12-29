@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.6.0] - 2026-12-29
+
+### ✨ Features
+* **Compile Mode:** `--mode verify|speed-profile|speed|everything` for `-o` and `-m` (default `speed`). `--keep-profiles` skips clearing profiles; `speed-profile` always keeps them.
+* **Reset:** `--reset <package>` removes an app's compiled code. Works with `--dry-run`.
+* **Compile Reasons:** New `--reason` filter, a summary breakdown, and a `reason` field in JSON output.
+* **Artifact Sizes:** `--size` shows oat/vdex/art disk usage (`artifact_bytes` in JSON); `--sort size` lists the largest first.
+* **Snapshot / Diff:** `--snapshot <file>` saves the state; `--diff <file>` lists changed, added and removed packages.
+* **Before → After:** `-m` ends with a count of each status change.
+* **Shell Completions:** `--completions <shell>`.
+
+### 🐛 Bug Fixes
+* **`-m` Ignored Filters:** `-f` and `-s` were ignored, so `-m -f <name>` recompiled every unoptimized user app.
+* **`-m` Downgraded `everything` Apps:** Apps compiled with `everything` were recompiled to `speed`.
+* **`-o <package>` Output:** Now lists only that package, not others whose names contain it.
+
+### ⚠️ Behavior Changes
+* `-s` now matches the status exactly (case-insensitive): `-s speed` no longer includes `speed-profile`.
+
+---
+
 ## [0.5.0] - 2026-12-16
 
 ### ✨ Features

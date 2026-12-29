@@ -1,6 +1,10 @@
+mod size;
+mod snapshot;
+
 use apk_info::Apk;
 use anyhow::{Context, Result};
-use clap::{Parser, ValueEnum};
+use clap::{CommandFactory, Parser, ValueEnum};
+use clap_complete::Shell;
 use colored::*;
 use rayon::prelude::*;
 use regex::Regex;
@@ -9,6 +13,8 @@ use std::fmt;
 use std::io::{self, IsTerminal, Write};
 use std::process::{Command, Stdio};
 use serde::Serialize;
+use size::format_bytes;
+use snapshot::{Snapshot, States};
 use serde_json::json;
 use std::sync::LazyLock;
 use std::time::Instant;
@@ -23,9 +29,13 @@ struct Args {
     #[arg(short, long)]
     filter: Option<String>,
 
-    /// Filter by specific dexopt status (e.g., 'speed', 'verify', 'error')
+    /// Filter by exact dexopt status (e.g., 'speed', 'verify', 'error')
     #[arg(short, long)]
     status: Option<String>,
+
+    /// Filter by compilation reason (e.g., 'bg-dexopt', 'install', 'cmdline')
+    #[arg(long)]
+    reason: Option<String>,
 
     /// Type of applications to analyze
     #[arg(short, long, value_enum, default_value_t = AppType::User)]
@@ -43,12 +53,44 @@ struct Args {
     #[arg(short = 'o', long = "optimize")]
     optimize: Option<String>,
 
-    /// Optimize all user apps that have no split part with 'speed' or 'speed-profile' status.
-    /// Runs `dexter -o <package>` for each qualifying app.
+    /// Optimize all user apps that have no split part compiled to the target mode or better.
+    /// Honors -f, -s and --reason.
     #[arg(short = 'm', long = "optimize-missing")]
     optimize_missing: bool,
 
-    /// Show what -o / -m would do without changing anything on the device.
+    /// Remove a package's compiled code to reclaim storage
+    #[arg(long, value_name = "PACKAGE", conflicts_with_all = ["optimize", "optimize_missing"])]
+    reset: Option<String>,
+
+    /// Compile mode for -o and -m [default: speed]
+    #[arg(long, value_enum, conflicts_with = "reset")]
+    mode: Option<CompileMode>,
+
+    /// Keep app profiles instead of clearing them before compiling (implied by --mode speed-profile)
+    #[arg(long, conflicts_with = "reset")]
+    keep_profiles: bool,
+
+    /// Show the disk space used by each app's oat/vdex/art files
+    #[arg(long, conflicts_with = "optimize_missing")]
+    size: bool,
+
+    /// Sort order; 'size' lists the largest first and implies --size
+    #[arg(long, value_enum, conflicts_with = "optimize_missing")]
+    sort: Option<SortKey>,
+
+    /// Save the current dexopt state to a file
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["diff", "optimize", "optimize_missing", "reset", "status", "reason", "size", "sort", "verbose"])]
+    snapshot: Option<String>,
+
+    /// Compare the current dexopt state with a saved snapshot
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["optimize", "optimize_missing", "reset", "status", "reason", "size", "sort", "verbose"])]
+    diff: Option<String>,
+
+    /// Print a shell completion script and exit
+    #[arg(long, value_name = "SHELL")]
+    completions: Option<Shell>,
+
+    /// Show what -o / -m / --reset would do without changing anything on the device.
     #[arg(short = 'n', long = "dry-run")]
     dry_run: bool,
 
@@ -73,6 +115,42 @@ impl fmt::Display for AppType {
         };
         write!(f, "{}", name)
     }
+}
+
+#[derive(Copy, Clone, ValueEnum, Debug, PartialEq)]
+enum CompileMode {
+    Verify,
+    SpeedProfile,
+    Speed,
+    Everything,
+}
+
+impl CompileMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            CompileMode::Verify => "verify",
+            CompileMode::SpeedProfile => "speed-profile",
+            CompileMode::Speed => "speed",
+            CompileMode::Everything => "everything",
+        }
+    }
+
+    /// Whether an app with this dexopt status needs no work to reach the mode.
+    /// 'speed' and 'speed-profile' are treated as equally good.
+    fn is_satisfied_by(self, status: &str) -> bool {
+        let compiled = matches!(status, "speed" | "speed-profile" | "everything" | "everything-profile");
+        match self {
+            CompileMode::Verify => compiled || status == "verify",
+            CompileMode::SpeedProfile | CompileMode::Speed => compiled,
+            CompileMode::Everything => status == "everything",
+        }
+    }
+}
+
+#[derive(Copy, Clone, ValueEnum, Debug, PartialEq)]
+enum SortKey {
+    Name,
+    Size,
 }
 
 #[derive(Debug)]
@@ -196,11 +274,16 @@ static AAPT_AVAILABLE: LazyLock<bool> = LazyLock::new(Package::is_aapt_available
 struct DexOptInfo {
     raw_line: String,
     status: String,
+    reason: Option<String>,
 }
 
 struct Analyzer {
     results: HashMap<String, Vec<DexOptInfo>>,
 }
+
+static REASON_EXTRACT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\breason=([^\]\s]+)").expect("Invalid regex for reason extraction")
+});
 
 static STATUS_EXTRACT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\bstatus=([^\]\s]+)").expect("Invalid regex for status extraction")
@@ -236,6 +319,7 @@ impl Analyzer {
                     results.entry(pkg.clone()).or_default().push(DexOptInfo {
                         raw_line: trimmed.to_string(),
                         status: cap[1].to_string(),
+                        reason: REASON_EXTRACT_RE.captures(trimmed).map(|c| c[1].to_string()),
                     });
                 }
             }
@@ -248,12 +332,34 @@ impl Analyzer {
         self.results.get(pkg_name)
     }
 
-    /// Returns true if any split part of this package already has 'speed' or 'speed-profile'.
-    fn has_speed_status(&self, pkg_name: &str) -> bool {
+    /// Returns true if any split part of this package already satisfies `mode`.
+    fn is_compiled(&self, pkg_name: &str, mode: CompileMode) -> bool {
         self.results
             .get(pkg_name)
-            .map(|infos| infos.iter().any(|i| i.status == "speed" || i.status == "speed-profile"))
-            .unwrap_or(false)
+            .is_some_and(|infos| infos.iter().any(|i| mode.is_satisfied_by(&i.status)))
+    }
+
+    /// True if no status/reason filter is set, or one dexopt line matches both.
+    fn matches(&self, pkg_name: &str, status: Option<&str>, reason: Option<&str>) -> bool {
+        if status.is_none() && reason.is_none() {
+            return true;
+        }
+        self.get_info(pkg_name).is_some_and(|infos| {
+            infos.iter().any(|i| {
+                status.is_none_or(|s| i.status.eq_ignore_ascii_case(s))
+                    && reason.is_none_or(|r| i.reason.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(r)))
+            })
+        })
+    }
+
+    /// The package's statuses, sorted and joined, for before/after comparison.
+    fn statuses(&self, pkg_name: &str) -> Vec<String> {
+        let mut list: Vec<String> = self
+            .get_info(pkg_name)
+            .map(|infos| infos.iter().map(|i| i.status.clone()).collect())
+            .unwrap_or_default();
+        list.sort();
+        list
     }
 }
 
@@ -280,10 +386,16 @@ impl UI {
         }
     }
 
-    fn print_header() {
+    fn print_header(with_size: bool) {
+        let size = if with_size {
+            format!("{} | ", format!("{:>10}", "Size").bold().underline())
+        } else {
+            String::new()
+        };
         println!(
-            "\n{} | {}\n",
+            "\n{} | {}{}\n",
             format!("{:<45}", "Package").bold().underline(),
+            size,
             format!("{:<30}", "DexOpt Status").bold().underline()
         );
     }
@@ -293,6 +405,7 @@ impl UI {
         pkg: &Package,
         app_label: Option<&str>,
         info_list: Option<&Vec<DexOptInfo>>,
+        bytes: Option<u64>,
         max_term_width: usize,
     ) -> io::Result<()> {
         let min_width: usize = 40;
@@ -361,6 +474,10 @@ impl UI {
 
         writeln!(stdout, "{}", format!("└{}┘", border).cyan())?;
 
+        if let Some(bytes) = bytes {
+            writeln!(stdout, "  artifacts: {}", format_bytes(bytes).bold())?;
+        }
+
         if let Some(infos) = info_list {
             let max_prefix_len = infos
                 .iter()
@@ -392,7 +509,13 @@ impl UI {
         Ok(())
     }
 
-    fn print_summary(total_apps: usize, stats: &BTreeMap<String, usize>, app_type: AppType) {
+    fn print_summary(
+        total_apps: usize,
+        stats: &BTreeMap<String, usize>,
+        reasons: &BTreeMap<String, usize>,
+        total_bytes: Option<u64>,
+        app_type: AppType,
+    ) {
         let width = 47;
         let b_blue = Color::BrightBlue;
         let b_yellow = Color::BrightYellow;
@@ -415,6 +538,9 @@ impl UI {
 
         Self::add_summary_line("App Scope", &app_type.to_string(), Color::Cyan, Color::Magenta, width);
         Self::add_summary_line("Total Apps Checked", &total_apps.to_string(), Color::Cyan, Color::BrightGreen, width);
+        if let Some(bytes) = total_bytes {
+            Self::add_summary_line("Artifact Size", &format_bytes(bytes), Color::Cyan, Color::BrightGreen, width);
+        }
 
         println!("{}", mid);
         let sub = "Profile Breakdown";
@@ -437,6 +563,23 @@ impl UI {
             for (profile, count) in stats {
                 let color = Self::get_status_color(profile);
                 Self::add_summary_line(profile, &count.to_string(), Color::Cyan, color, width);
+            }
+        }
+        if !reasons.is_empty() {
+            println!("{}", mid);
+            let sub = "Compile Reasons";
+            let p_s = (width - sub.len()) / 2;
+            let p_e = width - sub.len() - p_s;
+            println!(
+                "{}{}{}{}",
+                "║".color(b_blue),
+                " ".repeat(p_s),
+                sub.dimmed().bold(),
+                format!("{}{}", " ".repeat(p_e), "║").color(b_blue)
+            );
+            println!("{}", mid);
+            for (reason, count) in reasons {
+                Self::add_summary_line(reason, &count.to_string(), Color::Cyan, Color::White, width);
             }
         }
         println!("{}", format!("╚{}╝", "═".repeat(width)).color(b_blue));
@@ -477,47 +620,142 @@ fn is_shell_safe_target(target: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
 }
 
-/// The commands that optimize a package: clear its profiles, then compile to
-/// 'speed'. Shared by real runs and `--dry-run`; enforces the name allowlist.
-fn optimize_commands(target: &str) -> Result<[String; 2]> {
+fn ensure_safe_target(action: &str, target: &str) -> Result<()> {
     if !is_shell_safe_target(target) {
         anyhow::bail!(
-            "Refusing to optimize '{}': contains characters not valid in a package name",
+            "Refusing to {} '{}': contains characters not valid in a package name",
+            action,
             target
         );
     }
-    Ok([
-        format!("pm art clear-app-profiles {}", target),
-        format!("cmd package compile -m speed -f {}", target),
-    ])
+    Ok(())
 }
 
-/// Clears profiles and force-compiles one package. `Ok(true)` if the compile
-/// succeeded, `Ok(false)` if it ran and failed, `Err` if a command could not be
-/// spawned or the name was rejected. A failed profile clear only warns.
-fn optimize_package(target: &str) -> Result<bool> {
-    let [cmd_clear, cmd_compile] = optimize_commands(target)?;
-    let prefix = "[-]".cyan();
+/// The commands that optimize a package: clear its profiles (unless they are
+/// kept), then compile. Shared by real runs and `--dry-run`; enforces the name
+/// allowlist. 'speed-profile' compiles from the profile, so it is never cleared.
+fn optimize_commands(target: &str, mode: CompileMode, keep_profiles: bool) -> Result<Vec<String>> {
+    ensure_safe_target("optimize", target)?;
+    let mut cmds = Vec::new();
+    if !keep_profiles && mode != CompileMode::SpeedProfile {
+        cmds.push(format!("pm art clear-app-profiles {}", target));
+    }
+    cmds.push(format!("cmd package compile -m {} -f {}", mode.as_str(), target));
+    Ok(cmds)
+}
 
-    let status1 = Command::new("su")
+fn reset_command(target: &str) -> Result<String> {
+    ensure_safe_target("reset", target)?;
+    if target == "all" {
+        anyhow::bail!("--reset takes a single package name");
+    }
+    Ok(format!("cmd package compile --reset {}", target))
+}
+
+/// Runs a command through `su -c`; `Ok(true)` on a zero exit status.
+fn run_su(command: &str) -> Result<bool> {
+    Ok(Command::new("su")
         .arg("-c")
-        .arg(&cmd_clear)
+        .arg(command)
         .status()
-        .with_context(|| format!("Failed to clear app profiles for {}", target))?;
-    if !status1.success() {
-        eprintln!("{} Failed to clear app profiles for {}", prefix, target);
+        .with_context(|| format!("Failed to run '{}'", command))?
+        .success())
+}
+
+/// Optimizes one package. `Ok(true)` if the compile succeeded, `Ok(false)` if it
+/// ran and failed, `Err` if a command could not be spawned or the name was
+/// rejected. A failed profile clear only warns.
+fn optimize_package(target: &str, mode: CompileMode, keep_profiles: bool) -> Result<bool> {
+    let cmds = optimize_commands(target, mode, keep_profiles)?;
+    let prefix = "[-]".cyan();
+    let (compile, clear) = cmds.split_last().context("No commands to run")?;
+
+    for cmd in clear {
+        if !run_su(cmd)? {
+            eprintln!("{} Failed to clear app profiles for {}", prefix, target);
+        }
     }
 
-    let status2 = Command::new("su")
-        .arg("-c")
-        .arg(&cmd_compile)
-        .status()
-        .with_context(|| format!("Failed to compile {}", target))?;
-    if !status2.success() {
+    let ok = run_su(compile)?;
+    if !ok {
         eprintln!("{} Failed to compile {}", prefix, target);
     }
+    Ok(ok)
+}
 
-    Ok(status2.success())
+/// Counts "before → after" status changes across the optimized packages.
+fn transitions(names: &[&str], before: &Analyzer, after: &Analyzer) -> BTreeMap<String, usize> {
+    let describe = |a: &Analyzer, name: &str| {
+        let mut list = a.statuses(name);
+        list.dedup();
+        if list.is_empty() { "no info".to_string() } else { list.join("+") }
+    };
+    let mut counts = BTreeMap::new();
+    for name in names {
+        let key = format!("{} → {}", describe(before, name), describe(after, name));
+        *counts.entry(key).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// Handles `--snapshot` and `--diff`.
+fn run_snapshot(args: &Args, packages: &[Package], analyzer: &Analyzer) -> Result<()> {
+    let wanted = |name: &str| args.filter.as_ref().is_none_or(|f| name.contains(f));
+    let current: States = packages
+        .iter()
+        .filter(|p| wanted(&p.name))
+        .map(|p| (p.name.clone(), analyzer.statuses(&p.name)))
+        .collect();
+    let scope = args.r#type.to_string();
+
+    if let Some(ref path) = args.snapshot {
+        let count = current.len();
+        Snapshot { scope, packages: current }.save(path)?;
+        if args.json {
+            println!("{}", json!({ "snapshot": path, "packages": count }));
+        } else {
+            println!("{} Saved {} package(s) to {}", "[-]".cyan(), count, path);
+        }
+        return Ok(());
+    }
+
+    let Some(ref path) = args.diff else {
+        return Ok(());
+    };
+    let mut old = Snapshot::load(path)?;
+    if old.scope != scope {
+        anyhow::bail!(
+            "Snapshot was taken with --type {}, but this run uses --type {}",
+            old.scope.to_lowercase(),
+            scope.to_lowercase()
+        );
+    }
+    old.packages.retain(|name, _| wanted(name));
+    let changes = snapshot::diff(&old.packages, &current);
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&changes)?);
+        return Ok(());
+    }
+    if changes.is_empty() {
+        println!("{} No changes since the snapshot.", "[-]".cyan());
+        return Ok(());
+    }
+    let show = |s: &Option<Vec<String>>, missing: &str| match s {
+        None => missing.to_string(),
+        Some(v) if v.is_empty() => "no info".to_string(),
+        Some(v) => v.join(", "),
+    };
+    for c in &changes {
+        println!(
+            "{} : {} → {}",
+            c.package.bright_white(),
+            show(&c.before, "not in snapshot").dimmed(),
+            show(&c.after, "removed").bold()
+        );
+    }
+    println!("{} {} package(s) changed.", "[-]".cyan(), changes.len());
+    Ok(())
 }
 
 /// True for "y" / "yes" (any case, surrounding whitespace ignored).
@@ -537,15 +775,30 @@ fn confirm(question: &str) -> io::Result<bool> {
 fn main() -> Result<()> {
     // Parsed before the root check so --help/--version don't require root.
     let mut args = Args::parse();
-    if args.dry_run && args.optimize.is_none() && !args.optimize_missing {
-        anyhow::bail!("--dry-run only applies together with -o/--optimize or -m/--optimize-missing");
+    if let Some(shell) = args.completions {
+        clap_complete::generate(shell, &mut Args::command(), env!("CARGO_BIN_NAME"), &mut io::stdout());
+        return Ok(());
+    }
+    let compiles = args.optimize.is_some() || args.optimize_missing;
+    if args.dry_run && !compiles && args.reset.is_none() {
+        anyhow::bail!("--dry-run only applies together with -o/--optimize, -m/--optimize-missing or --reset");
+    }
+    if (args.mode.is_some() || args.keep_profiles) && !compiles {
+        anyhow::bail!("--mode and --keep-profiles only apply together with -o/--optimize or -m/--optimize-missing");
+    }
+    if (args.mode.is_some() || args.keep_profiles) && args.optimize.as_deref() == Some("all") {
+        anyhow::bail!("-o all runs the system dexopt job, which does not take --mode or --keep-profiles");
     }
     check_root()?;
+    let mode = args.mode.unwrap_or(CompileMode::Speed);
 
-    if let Some(ref target) = args.optimize {
+    // After -o or --reset, show the resulting state of just the targeted package.
+    let target = args.optimize.clone().or_else(|| args.reset.clone());
+    let mut only_package = None;
+    if let Some(target) = target {
         args.verbose = true;
         if target != "all" && args.filter.is_none() {
-            args.filter = Some(target.clone());
+            only_package = Some(target);
         }
     }
 
@@ -556,7 +809,7 @@ fn main() -> Result<()> {
             if target == "all" {
                 println!("{} {} su -c \"cmd package bg-dexopt-job\"", prefix, "Dry run, would run:".yellow().bold());
             } else {
-                let cmds = optimize_commands(target)?;
+                let cmds = optimize_commands(target, mode, args.keep_profiles)?;
                 println!("{} {} {}", prefix, "Dry run, would optimize:".yellow().bold(), target);
                 for cmd in &cmds {
                     println!("      su -c \"{}\"", cmd);
@@ -580,12 +833,25 @@ fn main() -> Result<()> {
                     eprintln!("{} Optimization command failed.", prefix);
                 }
             } else {
-                optimize_package(target)?;
+                optimize_package(target, mode, args.keep_profiles)?;
             }
         }
     }
 
-    if !args.json {
+    if let Some(ref target) = args.reset {
+        let cmd = reset_command(target)?;
+        if args.dry_run {
+            println!("{} {} su -c \"{}\"", prefix, "Dry run, would run:".yellow().bold(), cmd);
+        } else {
+            println!("{} {}", prefix, format!("Resetting package: {}", target).bold());
+            if !run_su(&cmd)? {
+                anyhow::bail!("Failed to reset {}", target);
+            }
+        }
+    }
+
+    let quiet = args.json;
+    if !quiet {
         println!("{} {} ({}) ...", prefix, "Fetching package list".bold(), args.r#type);
     }
     let packages = Package::fetch_list(args.r#type)?;
@@ -596,6 +862,10 @@ fn main() -> Result<()> {
     }
     let dump = Analyzer::fetch_dump()?;
     let analyzer = Analyzer::new(&dump);
+
+    if args.snapshot.is_some() || args.diff.is_some() {
+        return run_snapshot(&args, &packages, &analyzer);
+    }
 
     if args.optimize_missing {
         // Always user apps, regardless of --type.
@@ -609,19 +879,22 @@ fn main() -> Result<()> {
 
         let candidates: Vec<&Package> = user_packages
             .iter()
-            .filter(|pkg| !analyzer.has_speed_status(&pkg.name))
+            .filter(|pkg| args.filter.as_ref().is_none_or(|f| pkg.name.contains(f)))
+            .filter(|pkg| analyzer.matches(&pkg.name, args.status.as_deref(), args.reason.as_deref()))
+            .filter(|pkg| !analyzer.is_compiled(&pkg.name, mode))
             .collect();
 
         if candidates.is_empty() {
-            println!("{} {}", prefix, "All user apps already have speed/speed-profile — nothing to do.".green().bold());
+            println!("{} {}", prefix, "No matching user apps need compiling — nothing to do.".green().bold());
             return Ok(());
         }
 
         let total = candidates.len();
         println!(
-            "{} Found {} user app(s) without speed/speed-profile.",
+            "{} Found {} user app(s) not yet compiled to '{}' or better.",
             prefix,
-            total.to_string().yellow().bold()
+            total.to_string().yellow().bold(),
+            mode.as_str()
         );
 
         if args.dry_run {
@@ -634,7 +907,9 @@ fn main() -> Result<()> {
 
         // Prompt only on a terminal so scripts and Magisk services are unaffected.
         if !args.yes && io::stdin().is_terminal() {
-            let question = format!("Clear profiles and recompile {} app(s) with 'speed'?", total);
+            let clears = !args.keep_profiles && mode != CompileMode::SpeedProfile;
+            let action = if clears { "Clear profiles and recompile" } else { "Recompile" };
+            let question = format!("{} {} app(s) with '{}'?", action, total, mode.as_str());
             if !confirm(&question)? {
                 println!("{} Aborted.", prefix);
                 return Ok(());
@@ -652,7 +927,7 @@ fn main() -> Result<()> {
                 pkg.name.bright_white().bold()
             );
             // One bad package must not abort the whole batch.
-            match optimize_package(&pkg.name) {
+            match optimize_package(&pkg.name, mode, args.keep_profiles) {
                 Ok(true) => {}
                 Ok(false) => failed.push((pkg.name.clone(), "compile command failed".to_string())),
                 Err(e) => {
@@ -682,7 +957,7 @@ fn main() -> Result<()> {
             .collect();
 
         for (pkg, app_label, info_list) in display_data {
-            UI::print_block_entry(&mut stdout, pkg, app_label.as_deref(), info_list, max_term_width)?;
+            UI::print_block_entry(&mut stdout, pkg, app_label.as_deref(), info_list, None, max_term_width)?;
         }
 
         let mut stats: BTreeMap<String, usize> = BTreeMap::new();
@@ -693,7 +968,13 @@ fn main() -> Result<()> {
                 }
             }
         }
-        UI::print_summary(total, &stats, AppType::User);
+        UI::print_summary(total, &stats, &BTreeMap::new(), None, AppType::User);
+
+        let names: Vec<&str> = candidates.iter().map(|p| p.name.as_str()).collect();
+        println!("\n{}", "Before → After".bold().underline());
+        for (change, count) in transitions(&names, &analyzer, &updated_analyzer) {
+            println!("  {}: {} app(s)", change, count);
+        }
 
         if !failed.is_empty() {
             eprintln!("\n{} {} app(s) failed to optimize:", "[!]".red().bold(), failed.len());
@@ -706,85 +987,81 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    let with_size = args.size || args.sort == Some(SortKey::Size);
     if !args.json && !args.verbose {
-        UI::print_header();
+        UI::print_header(with_size);
     }
 
     let mut stdout = io::stdout();
     let mut stats: BTreeMap<String, usize> = BTreeMap::new();
+    let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
+    let mut total_bytes = 0u64;
     let mut total_displayed = 0;
     let mut json_results = Vec::new();
     let max_term_width = term_width();
 
-    let name_filtered: Vec<&Package> = packages
+    let selected: Vec<&Package> = packages
         .iter()
+        .filter(|pkg| only_package.as_ref().is_none_or(|t| &pkg.name == t))
         .filter(|pkg| args.filter.as_ref().is_none_or(|f| pkg.name.contains(f)))
+        .filter(|pkg| analyzer.matches(&pkg.name, args.status.as_deref(), args.reason.as_deref()))
         .collect();
 
-    let status_filtered: Vec<(&Package, Option<&Vec<DexOptInfo>>)> = name_filtered
-        .iter()
-        .filter_map(|pkg| {
-            let info_list = analyzer.get_info(&pkg.name);
-            if let Some(ref status_filter) = args.status {
-                let infos = info_list?;
-                if !infos.iter().any(|i| i.status.contains(status_filter)) {
-                    return None;
-                }
-                Some((*pkg, Some(infos)))
-            } else {
-                Some((*pkg, info_list))
-            }
+    let need_label = args.verbose || args.json;
+    let mut display_data: Vec<(&Package, Option<String>, Option<u64>)> = selected
+        .par_iter()
+        .map(|pkg| {
+            let label = if need_label { pkg.get_label() } else { None };
+            let bytes = with_size.then(|| size::artifact_bytes(&pkg.path));
+            (*pkg, label, bytes)
         })
         .collect();
+    if args.sort == Some(SortKey::Size) {
+        // Stable, so equal sizes stay in name order.
+        display_data.sort_by_key(|d| std::cmp::Reverse(d.2));
+    }
 
-    let display_data: Vec<(&Package, Option<String>, Option<&Vec<DexOptInfo>>)> =
-        if args.verbose || args.json {
-            status_filtered
-                .par_iter()
-                .map(|(pkg, info_list)| (*pkg, pkg.get_label(), *info_list))
-                .collect()
-        } else {
-            status_filtered
-                .iter()
-                .map(|(pkg, info_list)| (*pkg, None, *info_list))
-                .collect()
-        };
-
-    for (pkg, app_label, info_list) in display_data {
+    for (pkg, app_label, bytes) in display_data {
+        let info_list = analyzer.get_info(&pkg.name);
         total_displayed += 1;
+        total_bytes += bytes.unwrap_or(0);
 
         if let Some(infos) = info_list {
             for info in infos {
                 *stats.entry(info.status.clone()).or_insert(0) += 1;
+                if let Some(ref reason) = info.reason {
+                    *reasons.entry(reason.clone()).or_insert(0) += 1;
+                }
             }
         }
 
         if args.json {
-            json_results.push(json!({
+            let mut entry = json!({
                 "package": pkg.name,
                 "label": app_label,
                 "path": pkg.path,
                 "dexopt_info": info_list
-            }));
-        } else if args.verbose {
-            UI::print_block_entry(&mut stdout, pkg, app_label.as_deref(), info_list, max_term_width)?;
-        } else if let Some(infos) = info_list {
-            for (i, info) in infos.iter().enumerate() {
-                let colored_raw = UI::colorize_line(&info.raw_line, &info.status);
-                if i == 0 {
-                    writeln!(stdout, "{} | {}", format!("{:<45}", pkg.name).bright_white(), colored_raw)?;
-                } else {
-                    writeln!(stdout, "{:<45} | {}", "", colored_raw)?;
-                }
+            });
+            if let Some(bytes) = bytes {
+                entry["artifact_bytes"] = json!(bytes);
             }
-            writeln!(stdout)?;
+            json_results.push(entry);
+        } else if args.verbose {
+            UI::print_block_entry(&mut stdout, pkg, app_label.as_deref(), info_list, bytes, max_term_width)?;
         } else {
-            writeln!(
-                stdout,
-                "{} | {}",
-                format!("{:<45}", pkg.name).bright_white(),
-                "(no info found)".italic().red()
-            )?;
+            let size_col = |first: bool| match bytes {
+                Some(b) if first => format!("{:>10} | ", format_bytes(b)),
+                Some(_) => format!("{:>10} | ", ""),
+                None => String::new(),
+            };
+            let lines: Vec<String> = match info_list {
+                Some(infos) => infos.iter().map(|i| UI::colorize_line(&i.raw_line, &i.status)).collect(),
+                None => vec!["(no info found)".italic().red().to_string()],
+            };
+            for (i, line) in lines.iter().enumerate() {
+                let name = if i == 0 { pkg.name.as_str() } else { "" };
+                writeln!(stdout, "{} | {}{}", format!("{:<45}", name).bright_white(), size_col(i == 0), line)?;
+            }
             writeln!(stdout)?;
         }
     }
@@ -792,7 +1069,7 @@ fn main() -> Result<()> {
     if args.json {
         println!("{}", serde_json::to_string_pretty(&json_results)?);
     } else {
-        UI::print_summary(total_displayed, &stats, args.r#type);
+        UI::print_summary(total_displayed, &stats, &reasons, with_size.then_some(total_bytes), args.r#type);
 
         if args.verbose && !*AAPT_AVAILABLE {
             println!();
@@ -856,43 +1133,66 @@ mod tests {
     }
 
     #[test]
-    fn test_has_speed_status() {
+    fn test_is_compiled() {
         let dump = r#"
-[com.example.optimized]
-  arm64: [status=speed-profile] [reason=bg-dexopt] [primary-abi]
-[com.example.partially.optimized]
+[com.example.partial]
   arm64: [status=verify] [reason=prebuilt]
   arm64: [status=speed] [reason=cmdline]
-[com.example.unoptimized]
+[com.example.everything]
+  arm64: [status=everything] [reason=cmdline]
+[com.example.verify]
   arm64: [status=verify] [reason=prebuilt]
-[com.example.no.info]
 "#;
-        let analyzer = Analyzer::new(dump);
+        let a = Analyzer::new(dump);
+        assert!(a.is_compiled("com.example.partial", CompileMode::Speed));
+        assert!(a.is_compiled("com.example.everything", CompileMode::Speed));
+        assert!(!a.is_compiled("com.example.partial", CompileMode::Everything));
+        assert!(!a.is_compiled("com.example.verify", CompileMode::Speed));
+        assert!(a.is_compiled("com.example.verify", CompileMode::Verify));
+        assert!(!a.is_compiled("com.does.not.exist", CompileMode::Verify));
+    }
 
-        assert!(analyzer.has_speed_status("com.example.optimized"));
+    #[test]
+    fn test_status_and_reason_filters_are_exact() {
+        let a = Analyzer::new("[a.b]\n  arm64: [status=speed-profile] [reason=bg-dexopt]\n");
+        assert!(!a.matches("a.b", Some("speed"), None));
+        assert!(a.matches("a.b", Some("SPEED-PROFILE"), None));
+        assert!(a.matches("a.b", None, Some("bg-dexopt")));
+        assert!(!a.matches("a.b", Some("speed-profile"), Some("install")));
+        assert!(a.matches("missing", None, None));
+        assert!(!a.matches("missing", None, Some("install")));
+    }
 
-        assert!(analyzer.has_speed_status("com.example.partially.optimized"));
-
-        assert!(!analyzer.has_speed_status("com.example.unoptimized"));
-
-        assert!(!analyzer.has_speed_status("com.example.no.info"));
-
-        assert!(!analyzer.has_speed_status("com.does.not.exist"));
+    #[test]
+    fn test_transitions() {
+        let before = Analyzer::new("[a.b]\n  arm64: [status=verify]\n");
+        let after = Analyzer::new("[a.b]\n  arm64: [status=speed]\n");
+        let counts = transitions(&["a.b", "c.d"], &before, &after);
+        assert_eq!(counts["verify → speed"], 1);
+        assert_eq!(counts["no info → no info"], 1);
     }
 
     #[test]
     fn test_optimize_commands_are_built_for_safe_names() {
-        let [clear, compile] = optimize_commands("com.example.app").unwrap();
-        assert_eq!(clear, "pm art clear-app-profiles com.example.app");
-        assert_eq!(compile, "cmd package compile -m speed -f com.example.app");
-        assert!(optimize_commands("com.foo_bar-baz.App2").is_ok());
+        assert_eq!(
+            optimize_commands("com.example.app", CompileMode::Speed, false).unwrap(),
+            ["pm art clear-app-profiles com.example.app", "cmd package compile -m speed -f com.example.app"]
+        );
+        assert_eq!(
+            optimize_commands("com.foo_bar-baz.App2", CompileMode::SpeedProfile, false).unwrap(),
+            ["cmd package compile -m speed-profile -f com.foo_bar-baz.App2"]
+        );
+        assert_eq!(optimize_commands("a.b", CompileMode::Everything, true).unwrap().len(), 1);
+        assert_eq!(reset_command("a.b").unwrap(), "cmd package compile --reset a.b");
     }
 
     #[test]
-    fn test_optimize_commands_reject_shell_metacharacters() {
+    fn test_commands_reject_shell_metacharacters() {
         for bad in ["", "a b", "a;reboot", "a$(id)", "a`id`", "a&&b", "a|b", "a\nb", "a'b", "a\"b"] {
-            assert!(optimize_commands(bad).is_err(), "should reject {:?}", bad);
+            assert!(optimize_commands(bad, CompileMode::Speed, false).is_err(), "should reject {:?}", bad);
+            assert!(reset_command(bad).is_err(), "should reject {:?}", bad);
         }
+        assert!(reset_command("all").is_err());
     }
 
     #[test]
@@ -910,5 +1210,9 @@ mod tests {
         assert!(Args::try_parse_from(["dexter", "-m", "-n", "-y"]).is_ok());
         let a = Args::try_parse_from(["dexter", "-o", "com.example.app", "--dry-run"]).unwrap();
         assert!(a.dry_run && !a.yes);
+        assert!(Args::try_parse_from(["dexter", "-m", "--mode", "speed-profile", "-f", "x"]).is_ok());
+        assert!(Args::try_parse_from(["dexter", "--reset", "a.b", "-o", "a.b"]).is_err());
+        assert!(Args::try_parse_from(["dexter", "--diff", "f", "-s", "speed"]).is_err());
+        Args::command().debug_assert();
     }
 }
