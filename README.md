@@ -64,7 +64,7 @@ sudo ./target/release/dexter-rs -f google
 sudo ./target/release/dexter-rs -s run-from-apk
 sudo ./target/release/dexter-rs --reason install
 
-# Show artifact sizes, largest first
+# Show artifact sizes, largest first (same layout as -v)
 sudo ./target/release/dexter-rs --sort size
 
 # Output as JSON (useful for scripts)
@@ -116,7 +116,7 @@ Options:
       --reset <PACKAGE>      Remove a package's compiled code to reclaim storage
       --mode <MODE>          Compile mode for -o and -m [default: speed] [possible values: verify, speed-profile, speed, everything]
       --keep-profiles        Keep app profiles instead of clearing them before compiling (implied by --mode speed-profile)
-      --size                 Show the disk space used by each app's oat/vdex/art files
+      --size                 Show the disk space used by each app's oat/vdex/art files (uses the -v layout)
       --sort <SORT>          Sort order; 'size' lists the largest first and implies --size [possible values: name, size]
       --snapshot <FILE>      Save the current dexopt state to a file
       --diff <FILE>          Compare the current dexopt state with a saved snapshot

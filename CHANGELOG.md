@@ -5,8 +5,8 @@
 ### ✨ Features
 * **Compile Mode:** `--mode verify|speed-profile|speed|everything` for `-o` and `-m` (default `speed`). `--keep-profiles` skips clearing profiles; `speed-profile` always keeps them.
 * **Reset:** `--reset <package>` removes an app's compiled code. Works with `--dry-run`.
-* **Compile Reasons:** New `--reason` filter, a summary breakdown, and a `reason` field in JSON output.
-* **Artifact Sizes:** `--size` shows oat/vdex/art disk usage (`artifact_bytes` in JSON); `--sort size` lists the largest first.
+* **Compile Reasons:** New `--reason` filter, a color-coded summary breakdown, and a `reason` field in JSON output.
+* **Artifact Sizes:** `--size` shows oat/vdex/art disk usage in the `-v` layout (`artifact_bytes` in JSON); `--sort size` lists the largest first.
 * **Snapshot / Diff:** `--snapshot <file>` saves the state; `--diff <file>` lists changed, added and removed packages.
 * **Before → After:** `-m` ends with a count of each status change.
 * **Shell Completions:** `--completions <shell>`.

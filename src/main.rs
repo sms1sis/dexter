@@ -70,7 +70,7 @@ struct Args {
     #[arg(long, conflicts_with = "reset")]
     keep_profiles: bool,
 
-    /// Show the disk space used by each app's oat/vdex/art files
+    /// Show the disk space used by each app's oat/vdex/art files (uses the -v layout)
     #[arg(long, conflicts_with = "optimize_missing")]
     size: bool,
 
@@ -377,6 +377,18 @@ impl UI {
         }
     }
 
+    fn get_reason_color(reason: &str) -> Color {
+        match reason {
+            "bg-dexopt" => Color::Green,
+            "cmdline" => Color::Magenta,
+            "prebuilt" => Color::Yellow,
+            r if r.starts_with("install") => Color::Blue,
+            r if r.contains("boot") => Color::BrightCyan,
+            "error" | "unknown" => Color::Red,
+            _ => Color::White,
+        }
+    }
+
     fn colorize_line(line: &str, status: &str) -> String {
         let color = Self::get_status_color(status);
         if status == "error" {
@@ -386,16 +398,10 @@ impl UI {
         }
     }
 
-    fn print_header(with_size: bool) {
-        let size = if with_size {
-            format!("{} | ", format!("{:>10}", "Size").bold().underline())
-        } else {
-            String::new()
-        };
+    fn print_header() {
         println!(
-            "\n{} | {}{}\n",
+            "\n{} | {}\n",
             format!("{:<45}", "Package").bold().underline(),
-            size,
             format!("{:<30}", "DexOpt Status").bold().underline()
         );
     }
@@ -579,7 +585,7 @@ impl UI {
             );
             println!("{}", mid);
             for (reason, count) in reasons {
-                Self::add_summary_line(reason, &count.to_string(), Color::Cyan, Color::White, width);
+                Self::add_summary_line(reason, &count.to_string(), Color::Cyan, Self::get_reason_color(reason), width);
             }
         }
         println!("{}", format!("╚{}╝", "═".repeat(width)).color(b_blue));
@@ -988,8 +994,10 @@ fn main() -> Result<()> {
     }
 
     let with_size = args.size || args.sort == Some(SortKey::Size);
-    if !args.json && !args.verbose {
-        UI::print_header(with_size);
+    // Sizes are shown in the same block layout as -v.
+    let blocks = args.verbose || with_size;
+    if !args.json && !blocks {
+        UI::print_header();
     }
 
     let mut stdout = io::stdout();
@@ -1007,7 +1015,7 @@ fn main() -> Result<()> {
         .filter(|pkg| analyzer.matches(&pkg.name, args.status.as_deref(), args.reason.as_deref()))
         .collect();
 
-    let need_label = args.verbose || args.json;
+    let need_label = blocks || args.json;
     let mut display_data: Vec<(&Package, Option<String>, Option<u64>)> = selected
         .par_iter()
         .map(|pkg| {
@@ -1046,21 +1054,16 @@ fn main() -> Result<()> {
                 entry["artifact_bytes"] = json!(bytes);
             }
             json_results.push(entry);
-        } else if args.verbose {
+        } else if blocks {
             UI::print_block_entry(&mut stdout, pkg, app_label.as_deref(), info_list, bytes, max_term_width)?;
         } else {
-            let size_col = |first: bool| match bytes {
-                Some(b) if first => format!("{:>10} | ", format_bytes(b)),
-                Some(_) => format!("{:>10} | ", ""),
-                None => String::new(),
-            };
             let lines: Vec<String> = match info_list {
                 Some(infos) => infos.iter().map(|i| UI::colorize_line(&i.raw_line, &i.status)).collect(),
                 None => vec!["(no info found)".italic().red().to_string()],
             };
             for (i, line) in lines.iter().enumerate() {
                 let name = if i == 0 { pkg.name.as_str() } else { "" };
-                writeln!(stdout, "{} | {}{}", format!("{:<45}", name).bright_white(), size_col(i == 0), line)?;
+                writeln!(stdout, "{} | {}", format!("{:<45}", name).bright_white(), line)?;
             }
             writeln!(stdout)?;
         }
@@ -1071,7 +1074,7 @@ fn main() -> Result<()> {
     } else {
         UI::print_summary(total_displayed, &stats, &reasons, with_size.then_some(total_bytes), args.r#type);
 
-        if args.verbose && !*AAPT_AVAILABLE {
+        if blocks && !*AAPT_AVAILABLE {
             println!();
             eprintln!("{}", "Warning: 'aapt' is not installed. Some application labels might be missing.".yellow().bold());
             eprintln!("{}", "Install it via 'pkg install aapt' for the best experience.".yellow().bold());
