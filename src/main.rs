@@ -49,7 +49,7 @@ struct Args {
     #[arg(short, long)]
     json: bool,
 
-    /// Optimize application(s). Use 'all' for background dexopt job, or specify a package name.
+    /// Optimize application(s). Use 'all' for background dexopt job (or --mode speed-profile for all apps).
     #[arg(short = 'o', long = "optimize")]
     optimize: Option<String>,
 
@@ -62,7 +62,7 @@ struct Args {
     #[arg(long, value_name = "PACKAGE", conflicts_with_all = ["optimize", "optimize_missing"])]
     reset: Option<String>,
 
-    /// Compile mode for -o and -m [default: speed]
+    /// Compile mode for -o and -m [default: speed]; with '-o all', only speed-profile is supported
     #[arg(long, value_enum, conflicts_with = "reset")]
     mode: Option<CompileMode>,
 
@@ -668,6 +668,14 @@ fn optimize_commands(target: &str, mode: CompileMode, keep_profiles: bool) -> Re
     Ok(cmds)
 }
 
+fn optimize_all_command(mode: Option<CompileMode>) -> Result<&'static str> {
+    match mode {
+        Some(CompileMode::SpeedProfile) => Ok("cmd package compile -m speed-profile -f -a"),
+        Some(_) => anyhow::bail!("'-o all' supports only '--mode speed-profile'"),
+        None => Ok("cmd package bg-dexopt-job"),
+    }
+}
+
 fn reset_command(target: &str) -> Result<String> {
     ensure_safe_target("reset", target)?;
     if target == "all" {
@@ -810,8 +818,11 @@ fn main() -> Result<()> {
     if (args.mode.is_some() || args.keep_profiles) && !compiles {
         anyhow::bail!("--mode and --keep-profiles only apply together with -o/--optimize or -m/--optimize-missing");
     }
-    if (args.mode.is_some() || args.keep_profiles) && args.optimize.as_deref() == Some("all") {
-        anyhow::bail!("-o all runs the system dexopt job, which does not take --mode or --keep-profiles");
+    if args.optimize.as_deref() == Some("all") {
+        optimize_all_command(args.mode)?;
+        if args.keep_profiles && args.mode != Some(CompileMode::SpeedProfile) {
+            anyhow::bail!("--keep-profiles with '-o all' requires '--mode speed-profile'");
+        }
     }
     check_root()?;
     let mode = args.mode.unwrap_or(CompileMode::Speed);
@@ -831,7 +842,8 @@ fn main() -> Result<()> {
     if let Some(ref target) = args.optimize {
         if args.dry_run {
             if target == "all" {
-                println!("{} {} su -c \"cmd package bg-dexopt-job\"", prefix, "Dry run, would run:".yellow().bold());
+                let cmd = optimize_all_command(args.mode)?;
+                println!("{} {} su -c \"{}\"", prefix, "Dry run, would run:".yellow().bold(), cmd);
             } else {
                 let cmds = optimize_commands(target, mode, args.keep_profiles)?;
                 println!("{} {} {}", prefix, "Dry run, would optimize:".yellow().bold(), target);
@@ -841,7 +853,11 @@ fn main() -> Result<()> {
             }
         } else {
             let msg = if target == "all" {
-                "Triggering background dexopt job...".bold()
+                if args.mode == Some(CompileMode::SpeedProfile) {
+                    "Profile-guided compiling all apps...".bold()
+                } else {
+                    "Triggering background dexopt job...".bold()
+                }
             } else {
                 format!("Optimizing package: {}", target).bold()
             };
@@ -850,9 +866,9 @@ fn main() -> Result<()> {
             if target == "all" {
                 let status = Command::new("su")
                     .arg("-c")
-                    .arg("cmd package bg-dexopt-job")
+                    .arg(optimize_all_command(args.mode)?)
                     .status()
-                    .with_context(|| "Failed to execute background optimization")?;
+                    .with_context(|| "Failed to execute all-app optimization")?;
                 if !status.success() {
                     eprintln!("{} Optimization command failed.", prefix);
                 }
@@ -1208,6 +1224,21 @@ mod tests {
         );
         assert_eq!(optimize_commands("a.b", CompileMode::Everything, true).unwrap().len(), 1);
         assert_eq!(reset_command("a.b").unwrap(), "cmd package compile --reset a.b");
+    }
+
+    #[test]
+    fn test_optimize_all_command() {
+        assert_eq!(
+            optimize_all_command(Some(CompileMode::SpeedProfile)).unwrap(),
+            "cmd package compile -m speed-profile -f -a"
+        );
+        assert_eq!(
+            optimize_all_command(None).unwrap(),
+            "cmd package bg-dexopt-job"
+        );
+        assert!(optimize_all_command(Some(CompileMode::Verify)).is_err());
+        assert!(optimize_all_command(Some(CompileMode::Speed)).is_err());
+        assert!(optimize_all_command(Some(CompileMode::Everything)).is_err());
     }
 
     #[test]
