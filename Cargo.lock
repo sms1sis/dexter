@@ -335,7 +335,7 @@ dependencies = [
 
 [[package]]
 name = "dexter-rs"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "apk-info",
