@@ -82,6 +82,9 @@ sudo ./target/release/dexter-rs --reset com.example.app
 # Trigger system background dexopt job
 sudo ./target/release/dexter-rs -o all
 
+# Compile all installed apps using their profiles
+sudo ./target/release/dexter-rs -o all --mode speed-profile
+
 # Batch-optimize all user apps not yet compiled to the target mode or better.
 # Honors -f, -s and --reason
 # (asks for confirmation on an interactive terminal; add -y to skip)
@@ -111,10 +114,10 @@ Options:
   -t, --type <TYPE>          Type of applications to analyze [default: user] [possible values: user, system, all]
   -v, --verbose              Show detailed information for each package
   -j, --json                 Output results as JSON
-  -o, --optimize <OPTIMIZE>  Optimize application(s). Use 'all' for background dexopt job, or specify a package name
+  -o, --optimize <OPTIMIZE>  Optimize application(s). Use 'all' for background dexopt job (or --mode speed-profile for all apps), or specify a package name
   -m, --optimize-missing     Optimize all user apps that have no split part compiled to the target mode or better. Honors -f, -s and --reason
       --reset <PACKAGE>      Remove a package's compiled code to reclaim storage
-      --mode <MODE>          Compile mode for -o and -m [default: speed] [possible values: verify, speed-profile, speed, everything]
+      --mode <MODE>          Compile mode for -o and -m [default: speed] [possible values: verify, speed-profile, speed, everything]; with '-o all', only speed-profile is supported
       --keep-profiles        Keep app profiles instead of clearing them before compiling (implied by --mode speed-profile)
       --size                 Show the disk space used by each app's oat/vdex/art files (uses the -v layout)
       --sort <SORT>          Sort order; 'size' lists the largest first and implies --size [possible values: name, size]
@@ -130,6 +133,8 @@ Options:
 ### Compile Modes
 
 Used with `-o` and `-m` through `--mode`.
+
+`-o all --mode speed-profile` compiles all installed apps using their profiles. Unlike bare `-o all`, which triggers the system background dexopt job, this runs a direct all-packages compile. Other compile modes are not supported with `-o all`.
 
 | Mode | What it compiles | Profiles |
 |---|---|---|

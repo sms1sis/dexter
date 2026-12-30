@@ -15,6 +15,7 @@
 
 ### ✨ Features
 * **Compile Mode:** `--mode verify|speed-profile|speed|everything` for `-o` and `-m` (default `speed`). `--keep-profiles` skips clearing profiles; `speed-profile` always keeps them.
+* **All-App Profile Compilation:** `-o all --mode speed-profile` directly compiles all installed apps using their profiles; bare `-o all` still triggers the background dexopt job.
 * **Reset:** `--reset <package>` removes an app's compiled code. Works with `--dry-run`.
 * **Compile Reasons:** New `--reason` filter, a summary breakdown, and a `reason` field in JSON output.
 * **Artifact Sizes:** `--size` shows oat/vdex/art disk usage (`artifact_bytes` in JSON); `--sort size` lists the largest first.
