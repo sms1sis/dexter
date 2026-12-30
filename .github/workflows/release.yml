@@ -18,7 +18,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  ANDROID_API: "24"
+  ANDROID_API: "30"
 
 jobs:
   build:
