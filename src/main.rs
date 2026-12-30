@@ -365,6 +365,8 @@ impl Analyzer {
 
 /// Summary row for packages without a dexopt status, such as resource-only overlays.
 const NO_INFO: &str = "no dexopt info";
+const MIN_ANDROID_SDK: u32 = 30;
+const ART_SERVICE_SDK: u32 = 34;
 
 /// Counts a package once, by its first dexopt line (base APK), so that the
 /// summary rows add up to the number of packages.
@@ -658,14 +660,40 @@ fn ensure_safe_target(action: &str, target: &str) -> Result<()> {
 /// The commands that optimize a package: clear its profiles (unless they are
 /// kept), then compile. Shared by real runs and `--dry-run`; enforces the name
 /// allowlist. 'speed-profile' compiles from the profile, so it is never cleared.
-fn optimize_commands(target: &str, mode: CompileMode, keep_profiles: bool) -> Result<Vec<String>> {
+fn optimize_commands(
+    target: &str,
+    mode: CompileMode,
+    keep_profiles: bool,
+    sdk_level: Option<u32>,
+) -> Result<Vec<String>> {
     ensure_safe_target("optimize", target)?;
     let mut cmds = Vec::new();
     if !keep_profiles && mode != CompileMode::SpeedProfile {
-        cmds.push(format!("pm art clear-app-profiles {}", target));
+        let sdk_level = sdk_level.context("Android SDK level is required to clear app profiles")?;
+        cmds.push(profile_clear_command(target, sdk_level)?);
     }
     cmds.push(format!("cmd package compile -m {} -f {}", mode.as_str(), target));
     Ok(cmds)
+}
+
+fn profile_clear_command(target: &str, sdk_level: u32) -> Result<String> {
+    ensure_safe_target("clear profiles for", target)?;
+    if sdk_level < MIN_ANDROID_SDK {
+        anyhow::bail!(
+            "Android API {} is unsupported; Android 11 (API {}) or later is required",
+            sdk_level,
+            MIN_ANDROID_SDK
+        );
+    }
+    if sdk_level < ART_SERVICE_SDK {
+        Ok(format!("cmd package compile --reset {}", target))
+    } else {
+        Ok(format!("pm art clear-app-profiles {}", target))
+    }
+}
+
+fn compile_reset_succeeded(output: &str) -> bool {
+    output.trim() == "Success" || output.contains("PERFORMED")
 }
 
 fn optimize_all_command(mode: Option<CompileMode>) -> Result<&'static str> {
@@ -684,6 +712,21 @@ fn reset_command(target: &str) -> Result<String> {
     Ok(format!("cmd package compile --reset {}", target))
 }
 
+fn android_sdk_level() -> Result<u32> {
+    let output = Command::new("su")
+        .arg("-c")
+        .arg("getprop ro.build.version.sdk")
+        .output()
+        .context("Failed to read Android SDK version")?;
+    if !output.status.success() {
+        anyhow::bail!("Failed to read Android SDK version");
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .context("Android SDK version is not a valid number")
+}
+
 /// Runs a command through `su -c`; `Ok(true)` on a zero exit status.
 fn run_su(command: &str) -> Result<bool> {
     Ok(Command::new("su")
@@ -694,16 +737,35 @@ fn run_su(command: &str) -> Result<bool> {
         .success())
 }
 
+fn run_su_compile_reset(command: &str) -> Result<bool> {
+    let output = Command::new("su")
+        .arg("-c")
+        .arg(command)
+        .output()
+        .with_context(|| format!("Failed to run '{}'", command))?;
+    Ok(compile_reset_succeeded(&String::from_utf8_lossy(&output.stdout)))
+}
+
 /// Optimizes one package. `Ok(true)` if the compile succeeded, `Ok(false)` if it
 /// ran and failed, `Err` if a command could not be spawned or the name was
 /// rejected. A failed profile clear only warns.
-fn optimize_package(target: &str, mode: CompileMode, keep_profiles: bool) -> Result<bool> {
-    let cmds = optimize_commands(target, mode, keep_profiles)?;
+fn optimize_package(
+    target: &str,
+    mode: CompileMode,
+    keep_profiles: bool,
+    profile_reset_sdk: Option<u32>,
+) -> Result<bool> {
+    let cmds = optimize_commands(target, mode, keep_profiles, profile_reset_sdk)?;
     let prefix = "[-]".cyan();
     let (compile, clear) = cmds.split_last().context("No commands to run")?;
 
     for cmd in clear {
-        if !run_su(cmd)? {
+        let cleared = if profile_reset_sdk.is_some_and(|sdk| sdk < ART_SERVICE_SDK) {
+            run_su_compile_reset(cmd)?
+        } else {
+            run_su(cmd)?
+        };
+        if !cleared {
             eprintln!("{} Failed to clear app profiles for {}", prefix, target);
         }
     }
@@ -826,6 +888,26 @@ fn main() -> Result<()> {
     }
     check_root()?;
     let mode = args.mode.unwrap_or(CompileMode::Speed);
+    let needs_profile_clear = !args.keep_profiles
+        && mode != CompileMode::SpeedProfile
+        && (args
+            .optimize
+            .as_deref()
+            .is_some_and(|target| target != "all")
+            || args.optimize_missing);
+    let profile_reset_sdk = if needs_profile_clear {
+        let sdk_level = android_sdk_level()?;
+        if sdk_level < MIN_ANDROID_SDK {
+            anyhow::bail!(
+                "Android API {} is unsupported; Android 11 (API {}) or later is required",
+                sdk_level,
+                MIN_ANDROID_SDK
+            );
+        }
+        Some(sdk_level)
+    } else {
+        None
+    };
 
     // After -o or --reset, show the resulting state of just the targeted package.
     let target = args.optimize.clone().or_else(|| args.reset.clone());
@@ -845,7 +927,8 @@ fn main() -> Result<()> {
                 let cmd = optimize_all_command(args.mode)?;
                 println!("{} {} su -c \"{}\"", prefix, "Dry run, would run:".yellow().bold(), cmd);
             } else {
-                let cmds = optimize_commands(target, mode, args.keep_profiles)?;
+                let cmds =
+                    optimize_commands(target, mode, args.keep_profiles, profile_reset_sdk)?;
                 println!("{} {} {}", prefix, "Dry run, would optimize:".yellow().bold(), target);
                 for cmd in &cmds {
                     println!("      su -c \"{}\"", cmd);
@@ -873,7 +956,7 @@ fn main() -> Result<()> {
                     eprintln!("{} Optimization command failed.", prefix);
                 }
             } else {
-                optimize_package(target, mode, args.keep_profiles)?;
+                optimize_package(target, mode, args.keep_profiles, profile_reset_sdk)?;
             }
         }
     }
@@ -947,7 +1030,7 @@ fn main() -> Result<()> {
 
         // Prompt only on a terminal so scripts and Magisk services are unaffected.
         if !args.yes && io::stdin().is_terminal() {
-            let clears = !args.keep_profiles && mode != CompileMode::SpeedProfile;
+            let clears = profile_reset_sdk.is_some();
             let action = if clears { "Clear profiles and recompile" } else { "Recompile" };
             let question = format!("{} {} app(s) with '{}'?", action, total, mode.as_str());
             if !confirm(&question)? {
@@ -967,7 +1050,7 @@ fn main() -> Result<()> {
                 pkg.name.bright_white().bold()
             );
             // One bad package must not abort the whole batch.
-            match optimize_package(&pkg.name, mode, args.keep_profiles) {
+            match optimize_package(&pkg.name, mode, args.keep_profiles, profile_reset_sdk) {
                 Ok(true) => {}
                 Ok(false) => failed.push((pkg.name.clone(), "compile command failed".to_string())),
                 Err(e) => {
@@ -1215,15 +1298,57 @@ mod tests {
     #[test]
     fn test_optimize_commands_are_built_for_safe_names() {
         assert_eq!(
-            optimize_commands("com.example.app", CompileMode::Speed, false).unwrap(),
-            ["pm art clear-app-profiles com.example.app", "cmd package compile -m speed -f com.example.app"]
+            optimize_commands("com.example.app", CompileMode::Speed, false, Some(34)).unwrap(),
+            [
+                "pm art clear-app-profiles com.example.app",
+                "cmd package compile -m speed -f com.example.app"
+            ]
         );
         assert_eq!(
-            optimize_commands("com.foo_bar-baz.App2", CompileMode::SpeedProfile, false).unwrap(),
+            optimize_commands("com.example.app", CompileMode::Speed, false, Some(33)).unwrap(),
+            [
+                "cmd package compile --reset com.example.app",
+                "cmd package compile -m speed -f com.example.app"
+            ]
+        );
+        assert_eq!(
+            optimize_commands(
+                "com.foo_bar-baz.App2",
+                CompileMode::SpeedProfile,
+                false,
+                None
+            )
+            .unwrap(),
             ["cmd package compile -m speed-profile -f com.foo_bar-baz.App2"]
         );
-        assert_eq!(optimize_commands("a.b", CompileMode::Everything, true).unwrap().len(), 1);
+        assert_eq!(
+            optimize_commands("a.b", CompileMode::Everything, true, None)
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(reset_command("a.b").unwrap(), "cmd package compile --reset a.b");
+    }
+
+    #[test]
+    fn test_profile_clear_command_matches_android_api() {
+        assert!(profile_clear_command("a.b", 29).is_err());
+        for sdk_level in 30..34 {
+            assert_eq!(
+                profile_clear_command("a.b", sdk_level).unwrap(),
+                "cmd package compile --reset a.b"
+            );
+        }
+        for sdk_level in [34, 35, 36, 37, 38] {
+            assert_eq!(
+                profile_clear_command("a.b", sdk_level).unwrap(),
+                "pm art clear-app-profiles a.b"
+            );
+        }
+        assert!(profile_clear_command("a;id", 33).is_err());
+        assert!(compile_reset_succeeded("Success\n"));
+        assert!(compile_reset_succeeded("PERFORMED"));
+        assert!(!compile_reset_succeeded("Failure"));
     }
 
     #[test]
@@ -1244,7 +1369,7 @@ mod tests {
     #[test]
     fn test_commands_reject_shell_metacharacters() {
         for bad in ["", "a b", "a;reboot", "a$(id)", "a`id`", "a&&b", "a|b", "a\nb", "a'b", "a\"b"] {
-            assert!(optimize_commands(bad, CompileMode::Speed, false).is_err(), "should reject {:?}", bad);
+            assert!(optimize_commands(bad, CompileMode::Speed, false, Some(34)).is_err(), "should reject {:?}", bad);
             assert!(reset_command(bad).is_err(), "should reject {:?}", bad);
         }
         assert!(reset_command("all").is_err());

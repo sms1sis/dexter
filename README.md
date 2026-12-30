@@ -19,6 +19,7 @@ An advanced, high-performance Android DexOpt status analyzer written in Rust. Th
 ## Requirements
 
 - **Termux** or a Linux environment on Android.
+- **Android 11 (API 30) or newer** for the prebuilt Android binary, which is built with Android NDK API 30 as its minimum.
 - **Root access** (`su` or `tsu`) is required.
 - **aapt** (Android Asset Packaging Tool) is recommended for best results (fetching labels for system apps), but the tool works without it.
 - **Rust/Cargo** (for building from source).
@@ -138,10 +139,25 @@ Used with `-o` and `-m` through `--mode`.
 
 | Mode | What it compiles | Profiles |
 |---|---|---|
-| `speed` (default) | All code | Cleared first, unless `--keep-profiles` is given |
+| `speed` (default) | All code | Profiles reset first unless `--keep-profiles` is given |
 | `speed-profile` | Code listed in the app's profile | Always kept |
-| `verify` | Nothing, bytecode is only verified | Cleared first, unless `--keep-profiles` is given |
-| `everything` | Everything that can be compiled | Cleared first, unless `--keep-profiles` is given |
+| `verify` | Nothing, bytecode is only verified | Profiles reset first unless `--keep-profiles` is given |
+| `everything` | Everything that can be compiled | Profiles reset first unless `--keep-profiles` is given |
+
+For compile modes other than `speed-profile`, unless `--keep-profiles` is set, Dexter selects the profile reset command by Android version:
+
+| Android version | API level | Profile reset command |
+|---|---:|---|
+| Android 11 | 30 | `cmd package compile --reset <package>` |
+| Android 12 | 31–32 | `cmd package compile --reset <package>` |
+| Android 13 | 33 | `cmd package compile --reset <package>` |
+| Android 14 | 34 | `pm art clear-app-profiles <package>` |
+| Android 15 | 35 | `pm art clear-app-profiles <package>` |
+| Android 16 | 36 | `pm art clear-app-profiles <package>` |
+| Android 17 | 37 | `pm art clear-app-profiles <package>` |
+| Android 18 | 38 | `pm art clear-app-profiles <package>` |
+
+`--keep-profiles` and `speed-profile` skip the reset command.
 
 `-m` skips apps that already meet the target. For `speed` and `speed-profile`, any of `speed`, `speed-profile` or `everything` counts.
 
