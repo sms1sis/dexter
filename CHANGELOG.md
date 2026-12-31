@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.6.4] - 2026-12-31
+
+### 🐛 Bug Fixes
+* **Termux Batch Optimization:** `-m` skips the app hosting Dexter when detected, preventing the running Termux session from being terminated.
+
 ## [0.6.1] - 2026-12-29
 
 ### 🛠 Improvements
@@ -17,6 +22,7 @@
 * **Compile Mode:** `--mode verify|speed-profile|speed|everything` for `-o` and `-m` (default `speed`). `--keep-profiles` skips clearing profiles; `speed-profile` always keeps them.
 * **All-App Profile Compilation:** `-o all --mode speed-profile` directly compiles all installed apps using their profiles; bare `-o all` still triggers the background dexopt job.
 * **Android 11–18 Compatibility:** Use `cmd package compile --reset` on API 30–33 and ART Service profile clearing on API 34 and later. Android builds now target API 30 as their minimum.
+* **Batch Optimization Safety:** `-m` skips the app hosting Dexter (such as Termux) when detected, preventing the running session from being terminated.
 * **Reset:** `--reset <package>` removes an app's compiled code. Works with `--dry-run`.
 * **Compile Reasons:** New `--reason` filter, a summary breakdown, and a `reason` field in JSON output.
 * **Artifact Sizes:** `--size` shows oat/vdex/art disk usage (`artifact_bytes` in JSON); `--sort size` lists the largest first.

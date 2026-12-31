@@ -159,7 +159,7 @@ For compile modes other than `speed-profile`, unless `--keep-profiles` is set, D
 
 `--keep-profiles` and `speed-profile` skip the reset command.
 
-`-m` skips apps that already meet the target. For `speed` and `speed-profile`, any of `speed`, `speed-profile` or `everything` counts.
+`-m` skips apps that already meet the target. For `speed` and `speed-profile`, any of `speed`, `speed-profile` or `everything` counts. When Dexter can identify the app it is running from (for example, Termux), `-m` skips that host app so compiling it cannot terminate the session running Dexter.
 
 ### Snapshots
 

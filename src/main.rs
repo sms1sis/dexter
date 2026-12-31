@@ -11,6 +11,7 @@ use regex::Regex;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use serde::Serialize;
 use size::format_bytes;
@@ -646,6 +647,45 @@ fn is_shell_safe_target(target: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
 }
 
+fn app_package_from_path(path: &Path) -> Option<String> {
+    let parts: Vec<&str> = path
+        .components()
+        .filter_map(|part| part.as_os_str().to_str())
+        .collect();
+    for (index, part) in parts.iter().enumerate() {
+        if *part != "data" {
+            continue;
+        }
+        let package = match parts.get(index + 1).copied() {
+            Some("data") => parts.get(index + 2).copied(),
+            Some("user" | "user_de") => parts.get(index + 3).copied(),
+            _ => None,
+        };
+        if let Some(package) = package.filter(|name| is_shell_safe_target(name)) {
+            return Some(package.to_string());
+        }
+    }
+    None
+}
+
+fn running_app_package() -> Option<String> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| app_package_from_path(&path))
+        .or_else(|| {
+            ["PREFIX", "HOME"]
+                .iter()
+                .filter_map(std::env::var_os)
+                .map(|path| Path::new(&path).to_path_buf())
+                .find_map(|path| app_package_from_path(&path))
+        })
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .and_then(|path| app_package_from_path(&path))
+        })
+}
+
 fn ensure_safe_target(action: &str, target: &str) -> Result<()> {
     if !is_shell_safe_target(target) {
         anyhow::bail!(
@@ -1000,10 +1040,23 @@ fn main() -> Result<()> {
             &user_packages_storage
         };
 
+        let host_app_package = running_app_package();
+        if let Some(host_app) = host_app_package
+            .as_deref()
+            .filter(|host| user_packages.iter().any(|pkg| pkg.name == *host))
+        {
+            println!(
+                "{} Skipping the current app '{}' so compiling it doesn't close Dexter's host session.",
+                prefix,
+                host_app
+            );
+        }
+
         let candidates: Vec<&Package> = user_packages
             .iter()
             .filter(|pkg| args.filter.as_ref().is_none_or(|f| pkg.name.contains(f)))
             .filter(|pkg| analyzer.matches(&pkg.name, args.status.as_deref(), args.reason.as_deref()))
+            .filter(|pkg| host_app_package.as_deref() != Some(pkg.name.as_str()))
             .filter(|pkg| !analyzer.is_compiled(&pkg.name, mode))
             .collect();
 
@@ -1368,11 +1421,42 @@ mod tests {
 
     #[test]
     fn test_commands_reject_shell_metacharacters() {
-        for bad in ["", "a b", "a;reboot", "a$(id)", "a`id`", "a&&b", "a|b", "a\nb", "a'b", "a\"b"] {
-            assert!(optimize_commands(bad, CompileMode::Speed, false, Some(34)).is_err(), "should reject {:?}", bad);
+        for bad in [
+            "", "a b", "a;reboot", "a$(id)", "a`id`", "a&&b", "a|b", "a\nb", "a'b", "a\"b",
+        ] {
+            assert!(
+                optimize_commands(bad, CompileMode::Speed, false, Some(34)).is_err(),
+                "should reject {:?}",
+                bad
+            );
             assert!(reset_command(bad).is_err(), "should reject {:?}", bad);
         }
         assert!(reset_command("all").is_err());
+    }
+
+    #[test]
+    fn test_app_package_is_detected_from_android_private_paths() {
+        for (path, package) in [
+            ("/data/data/com.termux/files/usr/bin/dexter", "com.termux"),
+            ("/data/user/0/com.termux/files/home/dexter", "com.termux"),
+            (
+                "/data/user_de/10/com.example.host/files/usr/bin/dexter",
+                "com.example.host",
+            ),
+        ] {
+            assert_eq!(
+                app_package_from_path(Path::new(path)).as_deref(),
+                Some(package)
+            );
+        }
+        assert_eq!(
+            app_package_from_path(Path::new("/data/local/tmp/dexter")),
+            None
+        );
+        assert_eq!(
+            app_package_from_path(Path::new("/storage/emulated/0/dexter")),
+            None
+        );
     }
 
     #[test]
